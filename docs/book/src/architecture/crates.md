@@ -6,18 +6,22 @@ The workspace is split into layers. Edge crates talk to the outside world; core 
 
 ### `zeroclaw-runtime`
 
-The agent loop, security-policy enforcement, SOP engine, cron scheduler, SubAgent lifecycle, and RPC layer for zerocode. Depends on every other core and edge crate.
+The agent loop, tool-call policy enforcement, SOP engine, cron scheduler, SubAgent lifecycle, and RPC layer for zerocode. Depends on every other core and edge crate.
 
 Notable submodules:
 
 - `agent/`: the main request/response loop, streaming, tool-call orchestration
-- `security/`: policy types, sandbox detection, OTP, emergency stop
+- `security` and `approval` re-exports: compatibility paths for the `zeroclaw-security` crate
 - `sop/`: Standard Operating Procedure engine (see [SOP → Overview](../sop/index.md))
 - `subagent/`: SubAgent spawning and lifecycle (see [Delegation & SubAgents](../agents/delegation.md))
 - `cron/`, `daemon/`, `heartbeat/`: scheduling and long-running process management
 - `skills/`: skill compilation and execution
 - `service/`: systemd / launchctl / Windows Service integration
 - `rpc/`: the RPC layer for zerocode
+
+### `zeroclaw-security`
+
+Owns runtime security and approval behavior: security policy, sandbox detection and backends, authentication providers, OTP, emergency stop, and the approval manager. `zeroclaw-runtime` re-exports its public modules temporarily so existing imports keep working.
 
 ### `zeroclaw-config`
 

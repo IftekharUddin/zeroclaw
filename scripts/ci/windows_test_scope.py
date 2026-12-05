@@ -31,6 +31,7 @@ FULL_PATH_PREFIXES = (".github/actions/", "wit/")
 PLUGIN_HOST_PATH_PREFIXES = (
     "crates/zeroclaw-plugins/",
     "crates/zeroclaw-runtime/",
+    "crates/zeroclaw-security/",
     "crates/zeroclaw-config/",
     "wit/",
 )

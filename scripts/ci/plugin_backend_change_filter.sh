@@ -40,6 +40,7 @@ while IFS= read -r path; do
     case "$path" in
         crates/zeroclaw-plugins/*|\
         crates/zeroclaw-runtime/*|\
+        crates/zeroclaw-security/*|\
         crates/zeroclaw-config/*|\
         tests/channel_websocket_e2e.rs|\
         tests/plugin_channel_runtime_e2e.rs|\

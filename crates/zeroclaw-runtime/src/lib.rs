@@ -16,7 +16,7 @@ pub use zeroclaw_infra::util;
 
 pub mod agent;
 pub mod agent_lifecycle;
-pub mod approval;
+pub use zeroclaw_security::approval;
 pub mod browse;
 pub mod calendar;
 pub mod composition;
@@ -45,7 +45,7 @@ pub mod relay_dashboard;
 pub mod restart;
 pub mod routines;
 pub mod rpc;
-pub mod security;
+pub use zeroclaw_security::security;
 pub mod service;
 pub mod skills;
 pub mod sop;

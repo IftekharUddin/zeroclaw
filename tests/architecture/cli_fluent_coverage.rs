@@ -17,7 +17,7 @@ const SCAN_ROOTS: &[&str] = &[
     "src",
     "crates/zeroclaw-gateway/src",
     "crates/zeroclaw-providers/src/auth",
-    "crates/zeroclaw-runtime/src/approval",
+    "crates/zeroclaw-security/src/approval",
     "crates/zeroclaw-runtime/src/integrations",
 ];
 const LEGACY_ALLOWLIST: &str = include_str!("cli_fluent_legacy_allowlist.tsv");
@@ -49,7 +49,7 @@ fn user_facing_strings_route_through_fluent() {
         problems.is_empty(),
         "Bare user-facing string literal baseline changed. User-facing text must \
          come from the owning localization boundary, not a literal. Root CLI text \
-         uses a `cli-*` Fluent key via `zeroclaw_runtime::i18n`; other presentation \
+         uses a `cli-*` Fluent key via the owning i18n crate; other presentation \
          boundaries must use their documented adapter. Wrap new text in that \
          boundary, or exempt a deliberate line with `// i18n-exempt: <reason>`. \
          Existing debt is count-sensitive: remove stale baseline \

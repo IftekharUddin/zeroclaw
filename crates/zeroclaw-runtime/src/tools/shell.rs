@@ -823,6 +823,80 @@ mod tests {
     use zeroclaw_config::schema::DockerRuntimeConfig;
     use zeroclaw_tools::wrappers::RateLimitedTool;
 
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn docker_shell_tool_preserves_container_shell_identity() {
+        use crate::security::NoopSandbox;
+        use crate::security::docker::DockerSandbox;
+        use std::collections::HashMap;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use zeroclaw_api::tool::Tool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host_shell = root.join("host-only-shell");
+        let docker = root.join("docker-recorder");
+        std::fs::write(&host_shell, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::set_permissions(&host_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Only the recorder is executed; keep its bytes outside runtime writes.
+        let recorder =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docker-recorder.sh");
+        symlink(recorder, &docker).unwrap();
+        symlink(&host_shell, root.join("sh")).unwrap();
+        symlink(&host_shell, root.join("MixedCaseShell")).unwrap();
+        let path = std::env::join_paths([root.clone()]).unwrap();
+
+        for program in [
+            "sh".to_string(),
+            "MixedCaseShell".to_string(),
+            root.join("MixedCaseShell").to_str().unwrap().to_string(),
+        ] {
+            let runtime = Arc::new(NativeRuntime::with_shell(program.clone()));
+            let mut host_command = runtime
+                .build_shell_command_with_effective_path(
+                    "echo sandbox_identity",
+                    &root,
+                    Some(&path),
+                )
+                .unwrap();
+            NoopSandbox
+                .wrap_shell_command(host_command.as_std_mut(), runtime.shell_program())
+                .unwrap();
+            assert_eq!(host_command.as_std().get_program(), host_shell.as_os_str());
+
+            let sandbox = DockerSandbox::for_test_with_launcher(docker.clone());
+            let security = Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                workspace_dir: root.clone(),
+                allowed_commands: vec!["echo".into()],
+                ..SecurityPolicy::default()
+            });
+            let tool = ShellTool::new_with_sandbox(security, runtime, Arc::new(sandbox))
+                .with_tui_env(Some(HashMap::from([(
+                    "PATH".into(),
+                    path.to_str().unwrap().to_string(),
+                )])));
+            let result = tool
+                .execute(serde_json::json!({"command": "echo sandbox_identity"}))
+                .await
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+            let lines: Vec<_> = result.output.lines().collect();
+            assert_eq!(lines.first(), Some(&"DOCKER_RECORDER"));
+            let image_index = lines
+                .iter()
+                .position(|line| *line == "alpine:latest")
+                .unwrap();
+            assert_eq!(
+                &lines[image_index + 1..],
+                &[program.as_str(), "-c", "echo sandbox_identity"],
+                "container argv must retain the configured shell, not its host symlink target"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn get_session_id_returns_scoped_session_key() {
         let got = crate::agent::loop_::scope_session_key(Some("gw_abc-123".to_string()), async {

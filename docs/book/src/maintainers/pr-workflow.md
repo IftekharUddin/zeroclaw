@@ -229,7 +229,8 @@ The reviewer-side queue management, backlog pruning order, stale handling, label
 
 Review these paths attentively because they often contain boundary-relevant behavior:
 
-- `crates/zeroclaw-runtime/` (including `src/security/`)
+- `crates/zeroclaw-runtime/` (agent and tool execution)
+- `crates/zeroclaw-security/` (security policy, approval, and sandboxing)
 - `crates/zeroclaw-gateway/` (ingress, authentication, pairing)
 - `crates/zeroclaw-tools/` (anything with execution capability)
 - `.github/workflows/` and the release pipeline

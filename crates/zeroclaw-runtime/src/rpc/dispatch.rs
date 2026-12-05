@@ -8536,9 +8536,9 @@ impl RpcDispatcher {
             .sessions
             .with_session_effect(sid, |session| {
                 if self.access_policy == RpcAccessPolicy::RemoteSessionOwner
-                    && !session
+                    && session
                         .as_ref()
-                        .is_some_and(|s| s.owner_tui_id() == self.tui_id.as_deref())
+                        .is_none_or(|s| s.owner_tui_id() != self.tui_id.as_deref())
                 {
                     return Err(self.stale_session_incarnation_error());
                 }

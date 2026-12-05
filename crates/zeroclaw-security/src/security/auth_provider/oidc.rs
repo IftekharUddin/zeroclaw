@@ -711,7 +711,7 @@ impl OidcAuthProvider {
             .typ
             .as_deref()
             .is_none_or(|typ| typ.eq_ignore_ascii_case("JWT"));
-        if !typed && !(untyped && self.accepts_untyped_access_tokens()) {
+        if !(typed || untyped && self.accepts_untyped_access_tokens()) {
             return deny(DenyReason::BadCredential);
         }
         let Some(kid) = header.kid.as_deref().filter(|kid| !kid.trim().is_empty()) else {

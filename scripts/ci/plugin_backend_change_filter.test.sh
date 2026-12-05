@@ -36,6 +36,10 @@ expect "runtime live-config regression" "true" \
     "crates/zeroclaw-runtime/src/agent/plugin_live_config.rs"
 expect "runtime elsewhere" "true" \
     "crates/zeroclaw-runtime/src/tools/mod.rs"
+expect "extracted runtime security" "true" \
+    "crates/zeroclaw-security/src/security/policy.rs"
+expect "extracted runtime approval" "true" \
+    "crates/zeroclaw-security/src/approval/mod.rs"
 
 # Config-only changes must run the backend job: zeroclaw-config owns the
 # operator-facing plugin config surface that zeroclaw-plugins compiles

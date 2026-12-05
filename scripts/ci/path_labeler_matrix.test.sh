@@ -55,6 +55,8 @@ const positives = [
   ['hardware', 'src/peripherals/mod.rs'],
   ['hardware', 'crates/zeroclaw-api/src/peripherals_traits.rs'],
   ['hardware', 'firmware/esp32-ui/src/main.rs'],
+  ['security', 'crates/zeroclaw-security/src/security/policy.rs'],
+  ['security', 'crates/zeroclaw-security/src/approval/mod.rs'],
 ];
 const negatives = [
   ['cli', 'src/memory/mod.rs'],
@@ -63,6 +65,7 @@ const negatives = [
   ['hardware', 'crates/zeroclaw-api/src/channel.rs'],
   ['hardware', 'crates/zeroclaw-runtime/src/agent/history.rs'],
   ['hardware', 'docs/book/src/hardware/subsystem.md'],
+  ['security', 'crates/zeroclaw-security/tests/fixtures/shell-helper-stalled.sh'],
 ];
 
 for (const [label, file] of positives) {
