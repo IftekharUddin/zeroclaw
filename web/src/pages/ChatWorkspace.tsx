@@ -425,6 +425,7 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
               >
                 <AgentChatInner
                   agentAlias={tab.alias}
+                  visible={visible}
                   onStatus={onStatusFor(tab.key)}
                   takeUrlPrompt={tab.key === urlPrompt.paneKey ? takeUrlPrompt : undefined}
                 />

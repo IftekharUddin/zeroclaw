@@ -26,6 +26,7 @@ export function refreshChatBudget() {
 }
 
 interface ChatBudgetState {
+  canReadHistory: boolean;
   canRead: boolean;
   preference: BudgetPreference;
   select: (period: BudgetPreference) => void;
@@ -38,7 +39,9 @@ export const useChatBudget = () => useContext(ChatBudgetContext);
 export function ChatBudgetProvider({ children }: { children: ReactNode }) {
   const { session, token, reauthRequired } = useAuth();
   const inChat = useMatch('/agent/:alias') !== null;
-  const canRead = !reauthRequired && (session?.features.operator_pages ?? Boolean(token));
+  const hasUsageCredential = !reauthRequired && Boolean(session || token);
+  const canReadHistory = hasUsageCredential && (session?.features.chat ?? true);
+  const canRead = hasUsageCredential && (session?.features.operator_pages ?? true);
   const [preference, setPreference] = useState(loadPreference);
   const enabled = inChat && canRead && preference !== 'off';
 
@@ -116,7 +119,7 @@ export function ChatBudgetProvider({ children }: { children: ReactNode }) {
   usePolling(() => poll.current?.(), 5_000, [generation], enabled);
   const balance = enabled ? (result?.generation === generation ? result.value : 'loading') : null;
   return (
-    <ChatBudgetContext.Provider value={{ canRead, preference, select, balance }}>
+    <ChatBudgetContext.Provider value={{ canReadHistory, canRead, preference, select, balance }}>
       {children}
     </ChatBudgetContext.Provider>
   );

@@ -163,6 +163,8 @@ const { AgentProvider, useAgent, DETACHED_TURN_POLL_MS, STATE_CHECK_TIMEOUT_MS }
 );
 const { deleteSession, HttpError, ApiError } = await import('../lib/api.ts');
 const { DraftContext } = await import('../hooks/useDraft.ts');
+const { AuthProvider } = await import('../hooks/useAuth.ts');
+const { ChatBudgetProvider } = await import('./ChatBudgetContext.tsx');
 const { AgentChatInner } = await import('../pages/AgentChat.tsx');
 const { MemoryRouter } = await import('react-router-dom');
 const { setOidcSession } = await import('../lib/auth.ts');
@@ -363,7 +365,9 @@ async function mountChat(
                 ? createElement(
                   DraftContext.Provider,
                   { value: draftStore },
-                  createElement(AgentChatInner, { agentAlias: 'ops' }),
+                  createElement(AuthProvider, { children: createElement(ChatBudgetProvider, {
+                    children: createElement(AgentChatInner, { agentAlias: 'ops' }),
+                  }) }),
                 )
                 : null,
             ),
@@ -2804,6 +2808,29 @@ async function answer(socket: FakeSocket, text: string): Promise<void> {
 
 const endedNotice = (mounted: MountedChat) =>
   mounted.context().messages.filter((m) => m.notice && m.content.includes('This conversation has ended'));
+
+test('scoped usage history follows the open core conversation, including socket closure', async () => {
+  await withSession(scopedSession, async () => {
+    const runtime = new FakeSessionRuntime();
+    const mounted = await mountChat(runtime, true);
+    try {
+      const hasAction = () => mounted.renderer.root.findAllByType('button')
+        .some(button => nodeText(button) === 'View usage history');
+      assert.equal(mounted.context().activeConversationId, null);
+      assert.equal(hasAction(), false);
+      const socket = await startConversation(mounted, runtime, 'hello', 'core-owned-chat');
+      assert.notEqual(mounted.context().sessionId, 'core-owned-chat');
+      assert.equal(mounted.context().activeConversationId, 'core-owned-chat');
+      assert.equal(hasAction(), true);
+      assert.ok(!requestedUrls.some(url => url.includes('/api/cost/') || url.includes('/usage/requests')));
+      await act(async () => socket.emitClose(1006));
+      assert.equal(mounted.context().activeConversationId, null);
+      assert.equal(hasAction(), false);
+    } finally {
+      await unmount(mounted.renderer);
+    }
+  });
+});
 
 test('a lost turn result leaves the scoped conversation available', async () => {
   await withSession(scopedSession, async () => {

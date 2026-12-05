@@ -21,9 +21,11 @@ import {
 import { Button, Card } from '@/components/ui';
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import ChatWorkspace from '@/pages/ChatWorkspace';
+import { ChatUsageHistory } from '@/components/ChatUsageHistory';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
+import { useChatBudget } from '@/contexts/ChatBudgetContext';
 import { ChatBudgetCounter } from '@/components/ChatBudgetCounter';
 import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
@@ -199,10 +201,12 @@ export interface AgentChatStatus {
  */
 export function AgentChatInner({
   agentAlias,
+  visible = true,
   onStatus,
   takeUrlPrompt,
 }: {
   agentAlias: string;
+  visible?: boolean;
   onStatus?: (s: AgentChatStatus) => void;
   takeUrlPrompt?: () => string | null;
 }) {
@@ -228,6 +232,7 @@ export function AgentChatInner({
     clearAllMessages,
     startNewSession,
     sessionId,
+    activeConversationId,
     hydrated,
     addLocalMessage,
     abortSession,
@@ -242,6 +247,8 @@ export function AgentChatInner({
   // agent's model (that rewrites its config for everyone), upload, or open the
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
+  const budget = useChatBudget();
+  const sharedBalance = operator && typeof budget?.balance === 'object' ? budget.balance : null;
   const commands = useMemo(() => commandsFor(operator), [operator]);
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
@@ -1200,7 +1207,12 @@ export function AgentChatInner({
             </span>
           </div>
           <ContextBar contextMaxTokens={contextMaxTokens} contextModelWindow={contextModelWindow} contextInputTokens={contextInputTokens} contextInputTokensSource={contextInputTokensSource} />
-          <ChatBudgetCounter />
+          <ChatUsageHistory conversationId={visible ? activeConversationId : null} balance={sharedBalance}>
+            {action => <>
+              {operator && <ChatBudgetCounter>{() => action}</ChatBudgetCounter>}
+              {!sharedBalance && action}
+            </>}
+          </ChatUsageHistory>
         </div>
       </div>
     </div>

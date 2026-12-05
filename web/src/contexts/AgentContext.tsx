@@ -121,6 +121,8 @@ export interface AgentContextValue {
   clearAllMessages: () => void;
   /** Conversation currently on screen for this agent. */
   sessionId: string;
+  /** Public route ID for the open conversation. A scoped socket receives its ID from the core. */
+  activeConversationId: string | null;
   /**
    * True once the active conversation's transcript has loaded. Sending before
    * this would race the hydration fetch, whose all-or-nothing mutation fence
@@ -1878,6 +1880,7 @@ export function AgentProvider({
     deleteMessage,
     clearAllMessages,
     sessionId,
+    activeConversationId: perSocket ? conversationIdRef.current : sessionId,
     hydrated: hydratedSessionId === sessionId,
     sessionPersistence,
     reservedSessionIds: reservedSessionIds ?? NO_RESERVED_SESSIONS,

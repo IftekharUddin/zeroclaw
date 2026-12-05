@@ -17,7 +17,7 @@ function utcTime(timestamp: string): string {
   }).format(new Date(timestamp));
 }
 
-function headline(balance: ChatBudgetBalance): string {
+export function chatBudgetHeadline(balance: ChatBudgetBalance): string {
   if (balance.limit_usd == null) return t('budget.no_limit');
   if (!balance.pricing_complete || !balance.coverage_complete || balance.unresolved_requests > 0
     || balance.remaining_usd == null || !Number.isFinite(balance.remaining_usd)) {
@@ -70,7 +70,7 @@ export function ChatBudgetCounter({ children }: { children?: (balance: ChatBudge
       open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary className="cursor-pointer rounded-sm py-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-pc-accent">
         <span className="text-pc-text-secondary">{t(balance.period === 'day' ? 'budget.shared_day' : 'budget.shared_month')}</span>
-        {' · '}<strong className="font-medium tabular-nums">{headline(balance)}</strong>
+        {' · '}<strong className="font-medium tabular-nums">{chatBudgetHeadline(balance)}</strong>
       </summary>
       {expanded && <div className="border-t border-pc-border py-2">
         <p className="mb-2 text-pc-text-secondary">{t('budget.shared_explanation')}</p>

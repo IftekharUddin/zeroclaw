@@ -358,8 +358,47 @@ test('an open dashboard with an old operator preference skips the credentialed b
   };
   const mounted = await mountMeter('open');
   try {
-    assert.doesNotMatch(mounted.container.textContent!, /Show remaining budget in chat|Budget unavailable/);
+    assert.doesNotMatch(mounted.container.textContent!, /Show remaining budget in chat|Budget unavailable|View usage history/);
     assert.equal(reads, 0);
+  } finally {
+    await mounted.unmount();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a delayed shared balance preserves the open conversation history and its keyboard return', async () => {
+  const originalFetch = globalThis.fetch;
+  const fixture = await readFile(new URL('./fixtures/chat-budget-balance.json', import.meta.url), 'utf8');
+  let finishBalance!: (response: Response) => void;
+  let historyReads = 0;
+  globalThis.fetch = (input, init) => {
+    const url = String(input);
+    if (url.includes('/api/cost/balance?')) return new Promise(resolve => { finishBalance = resolve; });
+    if (url.includes('/usage/requests?')) {
+      historyReads++;
+      return Promise.resolve(Response.json({ requests: [], next_cursor: null }));
+    }
+    return originalFetch(input, init);
+  };
+  const mounted = await mountMeter('paired');
+  try {
+    const select = mounted.container.querySelector('select')!;
+    await act(async () => {
+      select.value = 'month';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const trigger = mounted.container.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!;
+    assert.equal(trigger.textContent, 'View usage history');
+    trigger.focus();
+    await act(async () => trigger.click());
+    const panel = document.querySelector<HTMLElement>('aside[role=dialog]')!;
+    assert.match(panel.textContent!, /No requests recorded/);
+    await act(async () => finishBalance(new Response(fixture)));
+    assert.equal(document.querySelector('aside[role=dialog]'), panel);
+    assert.match(panel.textContent!, /Balance adjustments/);
+    assert.equal(historyReads, 1);
+    await act(async () => panel.querySelector('button')!.click());
+    assert.equal(document.activeElement, mounted.container.querySelector('details > summary'));
   } finally {
     await mounted.unmount();
     globalThis.fetch = originalFetch;
