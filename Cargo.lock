@@ -14297,6 +14297,7 @@ dependencies = [
  "fluent",
  "serde_json",
  "sys-locale",
+ "tempfile",
  "toml 1.1.2+spec-1.1.0",
  "zeroclaw-config",
  "zeroclaw-log",
