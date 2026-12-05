@@ -15,6 +15,7 @@ import {
 } from '@/lib/ws';
 import { getActiveSessionId, newSessionId, setActiveSessionId } from '@/lib/chatSessions';
 import { getOidcSession } from '@/lib/auth';
+import { refreshChatBudget } from './ChatBudgetContext';
 import { navAccessFor } from '@/lib/navAccess';
 import { generateUUID } from '@/lib/uuid';
 import { t } from '@/lib/i18n';
@@ -846,6 +847,7 @@ export function AgentProvider({
 
       case 'message':
       case 'done': {
+        refreshChatBudget();
         const { completion: outcome } = foldTurnStream({
           type: msg.type,
           full_response: msg.full_response,
@@ -1083,6 +1085,7 @@ export function AgentProvider({
       }
 
       case 'aborted': {
+        refreshChatBudget();
         // Gateway sends this after a cancelled turn; the parked approval (if
         // any) is no longer valid because its request_id belongs to the old
         // turn. Clear so the banner does not linger across the abort.
@@ -1118,6 +1121,7 @@ export function AgentProvider({
         }
         // The refusal is shown above; the turn itself is still running.
         if (!errorEndsTurn(msg.code)) break;
+        refreshChatBudget();
         setTyping(false);
         foldTurnStream({ type: 'error' });
         setStreamingContent('');
@@ -1133,6 +1137,7 @@ export function AgentProvider({
 
     ws.onOpen = () => {
       if (version !== wsVersionRef.current) return;
+      refreshChatBudget();
       // The transport alone cannot send ahead of a queued first message.
       setConnected(!perSocket);
       setConversationLimited(false);

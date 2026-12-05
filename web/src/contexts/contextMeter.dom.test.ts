@@ -43,6 +43,9 @@ const { MemoryRouter } = await import('react-router-dom');
 const { AgentProvider, useAgent } = await import('./AgentContext.tsx');
 const { AgentChatInner } = await import('../pages/AgentChat.tsx');
 const { DraftContext } = await import('../hooks/useDraft.ts');
+const { AuthProvider } = await import('../hooks/useAuth.ts');
+const { ChatBudgetProvider, refreshChatBudget } = await import('./ChatBudgetContext.tsx');
+const { SettingsModal } = await import('../components/SettingsModal.tsx');
 
 class MeterSocket implements SessionSocket {
   onMessage: ((msg: WsMessage) => void) | null = null;
@@ -56,8 +59,10 @@ class MeterSocket implements SessionSocket {
   sendApprovalResponse(): void {}
 }
 
-async function mountMeter() {
+async function mountMeter(budgetMode?: 'paired' | 'open') {
   localStorage.clear();
+  if (budgetMode === 'paired') localStorage.setItem('zeroclaw_token', 'synthetic-test-pair');
+  if (budgetMode === 'open') localStorage.setItem('zeroclaw_chat_budget_period', 'month');
   localStorage.setItem('zeroclaw_active_session.ops', 'meter-session');
   const socket = new MeterSocket();
   const runtime: AgentSessionRuntime = {
@@ -75,8 +80,7 @@ async function mountMeter() {
   document.body.appendChild(container);
   const root = createRoot(container);
   await act(async () => {
-    root.render(createElement(MemoryRouter, null,
-      createElement(AgentProvider, {
+    const chat = createElement(AgentProvider, {
         agentAlias: 'ops', sessionRuntime: runtime,
         children: createElement(React.Fragment, null,
           createElement(Probe),
@@ -85,11 +89,18 @@ async function mountMeter() {
             setDraft: (key: string, value: string) => { drafts.set(key, value); },
             clearDraft: (key: string) => { drafts.delete(key); },
           } }, createElement(AgentChatInner, { agentAlias: 'ops' }))),
-      })));
+      });
+    const screen = budgetMode
+      ? createElement(AuthProvider, { children: createElement(ChatBudgetProvider, {
+          children: createElement(React.Fragment, null, chat, createElement(SettingsModal, { open: true, onClose() {} })),
+        }) }) : chat;
+    root.render(createElement(MemoryRouter, { initialEntries: ['/agent/ops'] }, screen));
   });
   assert.ok(socket.onMessage, 'the real AgentProvider installs the receiving callback');
   assert.ok(current?.hydrated, 'chat hydration completes before events are delivered');
   return {
+    container,
+    async reconnect() { await act(async () => { socket.onOpen?.(); }); },
     async receive(frame: WsMessage) {
       await act(async () => { socket.onMessage?.(frame); });
     },
@@ -262,3 +273,95 @@ test('an amount-free budget risk reaches the visible WebChat notice', async () =
 });
 
 test.after(async () => { await dom.happyDOM.close(); });
+
+test('chat renders the selected shared balance after a turn, a correction and reconnect', async () => {
+  const corrected = JSON.parse(await readFile(new URL('./fixtures/chat-budget-balance.json', import.meta.url), 'utf8'));
+  const beforeCorrection = {
+    ...corrected, remaining_usd: 0.4, effective_spend_usd: 9.6,
+    confirmed_spend_usd: 0, checkpoint_spend_usd: 0, estimated_spend_usd: 9.6, adjustment_usd: 0,
+    latest_cutoff: null, reconciled: false, active_checkpoints: 0, adjustments: [],
+  };
+  let answer = () => Response.json(beforeCorrection);
+  const requests: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = String(input);
+    if (!url.includes('/api/cost/balance?')) return originalFetch(input, init);
+    requests.push(url);
+    return Promise.resolve(answer());
+  };
+  const mounted = await mountMeter('paired');
+  try {
+    const select = mounted.container.querySelector('select')!;
+    const summary = () => mounted.container.querySelector('details > summary')?.textContent ?? '';
+    assert.equal(select.value, 'off');
+    assert.equal(requests.length, 0);
+    await act(async () => {
+      select.value = 'month';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    assert.match(requests[requests.length - 1]!, /period=month$/);
+    assert.match(summary(), /Shared instance budget · Monthly \(UTC\).*About \$0\.40 left of \$10/);
+    assert.equal(localStorage.getItem('zeroclaw_chat_budget_period'), 'month');
+
+    answer = () => Response.json(corrected);
+    await mounted.receive(done({ input_tokens: 12345 }));
+    assert.match(summary(), /About \$1\.60 left of \$10/);
+    const details = mounted.container.querySelector('details')!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    assert.match(details.textContent!, /Confirmed through[^$]*14:00 UTC\$7\.80/);
+    assert.match(details.textContent!, /Estimated since[^$]*14:00 UTC\$0\.60/);
+    assert.match(details.textContent!, /Requests with unknown or partial costs0/);
+
+    answer = () => Response.json({ ...corrected, estimated_spend_usd: 0, estimated_requests: 1, remaining_usd: 2.2 });
+    await act(async () => { refreshChatBudget(); });
+    assert.match(summary(), /About \$2\.20 left/);
+    answer = () => Response.json({ ...corrected, estimated_spend_usd: 0, estimated_requests: 0, remaining_usd: 2.2 });
+    await act(async () => { refreshChatBudget(); });
+    assert.doesNotMatch(summary(), /About/);
+
+    // A 204 and a failed request must evict even an open, previously successful balance.
+    answer = () => new Response(null, { status: 204 });
+    await act(async () => { refreshChatBudget(); });
+    assert.match(mounted.container.textContent!, /Cost tracking is off/);
+    assert.doesNotMatch(mounted.container.textContent!, /\$1\.60|\$7\.80/);
+
+    answer = () => Response.json({ ...corrected, pricing_complete: false, unresolved_requests: 2 });
+    await mounted.reconnect();
+    assert.match(summary(), /Remaining amount uncertain/);
+    assert.doesNotMatch(summary(), /\$/);
+
+    answer = () => new Response(null, { status: 403 });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    assert.match(mounted.container.textContent!, /Budget unavailable/);
+    assert.doesNotMatch(mounted.container.textContent!, /Shared instance budget|\$7\.80/);
+  } finally {
+    await mounted.unmount();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('an open dashboard with an old operator preference skips the credentialed balance and setting', async () => {
+  const originalFetch = globalThis.fetch;
+  let reads = 0;
+  globalThis.fetch = (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/health')) return Promise.resolve(Response.json({ require_pairing: false }));
+    if (url.includes('/api/cost/balance?')) {
+      reads++;
+      return Promise.resolve(new Response(null, { status: 401 }));
+    }
+    return originalFetch(input, init);
+  };
+  const mounted = await mountMeter('open');
+  try {
+    assert.doesNotMatch(mounted.container.textContent!, /Show remaining budget in chat|Budget unavailable/);
+    assert.equal(reads, 0);
+  } finally {
+    await mounted.unmount();
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -24,6 +24,7 @@ import ChatWorkspace from '@/pages/ChatWorkspace';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
+import { ChatBudgetCounter } from '@/components/ChatBudgetCounter';
 import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
@@ -1175,7 +1176,7 @@ export function AgentChatInner({
           )}
           </span>
         </div>
-        <div className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
+        <div className="flex flex-wrap items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
           <div className="flex items-center gap-2">
             <span
               className="status-dot"
@@ -1199,6 +1200,7 @@ export function AgentChatInner({
             </span>
           </div>
           <ContextBar contextMaxTokens={contextMaxTokens} contextModelWindow={contextModelWindow} contextInputTokens={contextInputTokens} contextInputTokensSource={contextInputTokensSource} />
+          <ChatBudgetCounter />
         </div>
       </div>
     </div>

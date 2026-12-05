@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ThemeProvider } from "./contexts/ThemeContext";
+import { ChatBudgetProvider } from "./contexts/ChatBudgetContext";
 
 import { loadLocale, saveLocale } from "./contexts/ThemeContext";
 import { ReauthPrompt } from "./components/auth/ReauthPrompt";
@@ -195,7 +196,7 @@ function AppContent() {
         <LocaleContext.Provider value={{ locale, setAppLocale }}>
           <FreshInstallRedirect />
           <ReauthPrompt />
-          <Router />
+          <ChatBudgetProvider><Router /></ChatBudgetProvider>
         </LocaleContext.Provider>
       </ConfigDraftProvider>
     </DraftContext.Provider>

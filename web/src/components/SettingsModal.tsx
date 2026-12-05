@@ -5,6 +5,7 @@ import { t } from '@/lib/i18n';
 import type { AccentColor, UiFont, MonoFont, ThemeMode } from '@/contexts/ThemeContext';
 import { uiFontStacks, monoFontStacks } from '@/contexts/ThemeContext';
 import { colorThemes } from '@/contexts/colorThemes';
+import { useChatBudget } from '@/contexts/ChatBudgetContext';
 
 const themeOptions: { value: ThemeMode; icon: typeof Sun; labelKey: string; previewBg: string; previewFg: string }[] = [
   { value: 'system', icon: Laptop, labelKey: 'theme.system', previewBg: 'linear-gradient(135deg, #1e1e24 50%, #f4f4f5 50%)', previewFg: '#d4d4d8' },
@@ -140,6 +141,7 @@ interface Props {
 }
 
 export function SettingsModal({ open, onClose }: Props) {
+  const budget = useChatBudget();
   const {
     theme, accent, colorTheme, uiFont, monoFont, uiFontSize, monoFontSize,
     setTheme, setAccent, setColorTheme, setUiFont, setMonoFont, setUiFontSize, setMonoFontSize,
@@ -258,6 +260,19 @@ export function SettingsModal({ open, onClose }: Props) {
           {tab === 'appearance' && (
             <>
               <SectionTitle>{t('settings.appearance')}</SectionTitle>
+
+              {budget?.canRead && <label className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-pc-text">
+                {t('budget.setting')}
+                <select value={budget.preference} className="rounded-md border border-pc-border bg-pc-surface px-2 py-1.5"
+                  onChange={event => {
+                    const period = event.target.value;
+                    if (period === 'day' || period === 'month' || period === 'off') budget.select(period);
+                  }}>
+                  <option value="off">{t('budget.off')}</option>
+                  <option value="day">{t('budget.day')}</option>
+                  <option value="month">{t('budget.month')}</option>
+                </select>
+              </label>}
 
               <div className="mb-3">
                 <div className="text-xs mb-2 text-pc-text-secondary">{t('theme.mode')}</div>
