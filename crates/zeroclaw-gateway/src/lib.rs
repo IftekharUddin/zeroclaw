@@ -2758,6 +2758,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/memory", post(api::handle_api_memory_store))
         .route("/api/memory/{key}", delete(api::handle_api_memory_delete))
         .route("/api/cost", get(api::handle_api_cost))
+        .route("/api/cost/balance", get(api::handle_api_cost_balance))
         .route(
             "/api/openrouter/credits",
             get(api::handle_api_openrouter_credits),
@@ -11045,6 +11046,7 @@ path = "{trigger_path}"
             "fixture".to_string(),
             CustomModelProviderConfig {
                 base: ModelProviderConfig {
+                    billing_account: Some("fixture_account".into()),
                     api_key: Some("test-key".to_string()),
                     uri: Some(provider_url.to_string()),
                     model: Some("fixture-model".to_string()),
@@ -11245,6 +11247,29 @@ data: [DONE]\n\n";
         let stats = by_agent.get("web").expect("agent alias attribution");
         assert_eq!(stats.total_tokens, 15);
         assert!(stats.cost_usd > 0.0);
+        // A scoped request retains the account bound by the actual serving profile, so a
+        // normal account statement can cover the row without a whole-ledger declaration.
+        let through = chrono::Utc::now();
+        let receipt = tracker
+            .reconcile(&zeroclaw_config::cost::ReconcileRequest {
+                period: zeroclaw_config::cost::BudgetPeriod::Day,
+                period_start: through.date_naive(),
+                account: "fixture_account".into(),
+                reported: "0.25".parse().unwrap(),
+                through,
+                whole_ledger: false,
+                replace: None,
+            })
+            .unwrap();
+        assert_eq!(receipt.revision.local_at_entry_usd, stats.cost_usd);
+        assert_eq!(receipt.balance.confirmed_spend_usd, 0.25);
+        assert_eq!(
+            tracker
+                .get_summary_for_agent("web")
+                .unwrap()
+                .session_cost_usd,
+            stats.cost_usd
+        );
     }
 
     #[tokio::test]

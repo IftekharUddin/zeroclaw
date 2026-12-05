@@ -1,3 +1,8 @@
+mod balance;
+pub use balance::{
+    Adjustment, BudgetBalance, BudgetPeriod, ReconcileRequest, ReconciliationReceipt, ReportedUsd,
+};
+
 use super::types::{
     AgentCostStats, AttemptEvidence, BudgetCheck, CostRecord, CostSummary, ModelStats, TokenUsage,
     UsagePeriod,
@@ -452,8 +457,26 @@ impl CostTracker {
         }
 
         let mut storage = self.lock_storage();
-        let (daily_cost, monthly_cost) = storage.get_aggregated_costs_at_period(period)?;
+        let (mut daily_cost, mut monthly_cost) = storage.get_aggregated_costs_at_period(period)?;
         let day = storage.reporting_period().day;
+        if storage.has_checkpoints()? {
+            let now = Utc::now();
+            let as_of = if day == now.date_naive() {
+                now
+            } else {
+                day.succ_opt()
+                    .context("budget day out of range")?
+                    .and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    - chrono::Duration::nanoseconds(1)
+            };
+            daily_cost = storage
+                .budget_balance_at(BudgetPeriod::Day, as_of, config.daily_limit_usd)?
+                .effective_spend_usd;
+            monthly_cost = storage
+                .budget_balance_at(BudgetPeriod::Month, as_of, config.monthly_limit_usd)?
+                .effective_spend_usd;
+        }
 
         // Check daily limit (shared). A shared-capped scope tightens the
         // global daily limit by its per-hop ceiling; the global limit is
@@ -593,12 +616,25 @@ impl CostTracker {
         task_id: Option<String>,
         conversation_id: Option<String>,
     ) -> Result<()> {
+        self.record_usage_for_account(usage, agent_alias, task_id, conversation_id, None)
+    }
+
+    /// Write the account bound to the physical provider that incurred this charge.
+    pub fn record_usage_for_account(
+        &self,
+        usage: TokenUsage,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        conversation_id: Option<String>,
+        billing_account: Option<&str>,
+    ) -> Result<()> {
         self.record_usage_with_owned_task_attribution_inner_with_sync(
             usage,
             agent_alias,
             task_id,
             conversation_id,
             None,
+            billing_account,
             true,
             File::sync_all,
         )
@@ -612,6 +648,7 @@ impl CostTracker {
         task_id: Option<String>,
         conversation_id: Option<String>,
         attempt: (uuid::Uuid, AttemptEvidence),
+        billing_account: Option<&str>,
     ) -> Result<()> {
         self.record_usage_with_owned_task_attribution_inner_with_sync(
             usage,
@@ -619,6 +656,7 @@ impl CostTracker {
             task_id,
             conversation_id,
             Some(attempt),
+            billing_account,
             true,
             File::sync_all,
         )
@@ -646,6 +684,7 @@ impl CostTracker {
             task_id,
             None,
             None,
+            None,
             honor_enabled,
             File::sync_all,
         )
@@ -659,6 +698,7 @@ impl CostTracker {
         task_id: Option<String>,
         conversation_id: Option<String>,
         attempt: Option<(uuid::Uuid, AttemptEvidence)>,
+        billing_account: Option<&str>,
         honor_enabled: bool,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
@@ -694,6 +734,7 @@ impl CostTracker {
         };
         let record = CostRecord {
             id: id.to_string(),
+            billing_account: billing_account.map(str::to_owned),
             attempt,
             session_id: self.session_id.clone(),
             agent_alias: effective_alias.clone(),
@@ -1208,6 +1249,8 @@ impl CostSummaryAccumulator {
 struct CostStorage {
     /// JSONL ledger path.
     path: PathBuf,
+    /// Reconstructible day/month views over the immutable request ledger.
+    balances: std::cell::RefCell<balance::BalanceCache>,
     /// Cached total for the current UTC day.
     daily_cost_usd: f64,
     /// Cached total for the current UTC month.
@@ -1282,6 +1325,7 @@ impl CostStorage {
         let now = Utc::now();
         Ok(Self {
             path: path.to_path_buf(),
+            balances: Default::default(),
             daily_cost_usd: 0.0,
             monthly_cost_usd: 0.0,
             daily_cost_by_agent: HashMap::new(),
@@ -1311,22 +1355,30 @@ impl CostStorage {
     /// concatenated-record recovery also fails leaves unreadable bytes
     /// behind. Callers use that count to report the ledger as incomplete;
     /// the raw lines are never rewritten.
-    fn for_each_record<F>(&self, mut on_record: F) -> Result<usize>
+    fn for_each_record<F>(&self, on_record: F) -> Result<usize>
     where
         F: FnMut(CostRecord),
     {
-        if !self.path.exists() {
+        let Some(file) = self.open_ledger()? else {
             return Ok(0);
+        };
+        self.visit_records(BufReader::new(file), on_record)
+    }
+
+    fn open_ledger(&self) -> Result<Option<File>> {
+        match File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e)
+                .with_context(|| format!("Failed to open cost ledger {}", self.path.display())),
         }
+    }
 
-        let file = File::open(&self.path).with_context(|| {
-            format!(
-                "Failed to read cost storage from {}",
-                self.path.display().to_string()
-            )
-        })?;
-        let reader = BufReader::new(file);
-
+    fn visit_records(
+        &self,
+        reader: impl BufRead,
+        mut on_record: impl FnMut(CostRecord),
+    ) -> Result<usize> {
         let mut rejected_records = 0_usize;
         for (line_number, line) in reader.lines().enumerate() {
             let raw_line = line.with_context(|| {
@@ -1799,6 +1851,7 @@ mod tests {
                 usage,
                 None,
                 Some("task-a".to_string()),
+                None,
                 None,
                 None,
                 true,

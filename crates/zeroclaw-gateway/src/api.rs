@@ -1438,6 +1438,85 @@ pub async fn handle_api_cost(
     }
 }
 
+#[derive(Deserialize)]
+pub struct BalanceQuery {
+    pub period: zeroclaw_config::cost::BudgetPeriod,
+}
+
+/// Shared spend requires the same fleet-wide Cost:Read authority used by cost/query.
+/// Native callers must actually possess a paired operator token even on an unpaired gateway.
+fn require_shared_cost_read(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    use crate::dashboard_session::{DashboardCaller, current_caller};
+    use zeroclaw_api::grants::{Resource, Verb};
+    match current_caller() {
+        Some(DashboardCaller::Session(session)) => {
+            if let Some(rejection) = session.ended_now() {
+                return Err(rejection.body());
+            }
+            if session.grants.permits(Resource::Cost, Verb::Read) {
+                return Ok(());
+            }
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error":"Shared cost read permission required"})),
+            ))
+        }
+        Some(DashboardCaller::Rejected(rejection)) => Err(rejection.body()),
+        None if !headers.contains_key(crate::principal_gate::AUTH_PROVIDER_HEADER)
+            && extract_bearer_token(headers)
+                .is_some_and(|token| !token.is_empty() && state.pairing.token_is_paired(token)) =>
+        {
+            Ok(())
+        }
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(
+                serde_json::json!({"error":"A paired operator or authorized dashboard session is required"}),
+            ),
+        )),
+    }
+}
+
+pub async fn handle_api_cost_balance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<BalanceQuery>,
+) -> axum::response::Response {
+    if let Err(e) = require_shared_cost_read(&state, &headers) {
+        return e.into_response();
+    }
+    let Some(tracker) = state.cost_tracker.clone() else {
+        return if state.config.read().cost.enabled {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::NO_CONTENT
+        }
+        .into_response();
+    };
+    if !tracker.is_enabled() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let balance = tokio::task::spawn_blocking(move || tracker.budget_balance(query.period)).await;
+    if let Err(e) = require_shared_cost_read(&state, &headers) {
+        return e.into_response();
+    }
+    match balance {
+        Ok(Ok(snapshot)) => (
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(snapshot),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":"Could not read shared budget balance"})),
+        )
+            .into_response(),
+    }
+}
+
 /// GET /api/openrouter/credits — account credit totals for an active
 /// OpenRouter-backed agent. The dashboard treats 204 as unavailable and hides
 /// the card. Secrets and upstream response bodies never cross this boundary.
@@ -3259,6 +3338,31 @@ pub(crate) mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         response_json(response).await
+    }
+
+    #[tokio::test]
+    async fn shared_budget_balance_requires_a_real_credential_even_without_pairing() {
+        let state = test_state(Config::default());
+        let query = || {
+            Query(BalanceQuery {
+                period: zeroclaw_config::cost::BudgetPeriod::Day,
+            })
+        };
+        let response =
+            handle_api_cost_balance(State(state.clone()), HeaderMap::new(), query()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response_json(response).await.get("remaining_usd").is_none());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer unused-test-bearer".parse().unwrap(),
+        );
+        assert_eq!(
+            handle_api_cost_balance(State(state), headers, query())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

@@ -222,6 +222,59 @@ This warning means the displayed spend is a lower bound and the remaining cap
 headroom is an upper bound, not complete accounting. Legacy rows cannot trigger
 it because their historical pricing provenance is unknown.
 
+### Reconcile a provider statement
+
+Use a local account alias for the account shown on the provider's billing page.
+Set the same alias on every configured model-provider profile that bills that
+account. For example, add the following field to an existing profile.
+
+```toml
+[providers.models.openai.production]
+billing_account = "studio"
+```
+
+ZeroClaw records the account of the profile that served each request, including
+retries and fallbacks. A new binding applies to requests served with that
+configuration. Existing request rows keep their original attribution.
+
+With cost tracking enabled, enter the provider's cumulative USD spend from the
+start of the UTC calendar day or month through an inclusive cutoff. Supply the
+same period as the provider. For a monthly statement, use `--month 2026-03`
+in place of `--day 2026-03-04`. A day statement adjusts the daily budget, and
+a month statement adjusts the monthly budget.
+
+```sh
+zeroclaw cost reconcile --account studio --day 2026-03-04 \
+  --currency USD --through 2026-03-04T14:00:00Z --spent 7.80
+zeroclaw cost balance --period day --json
+```
+
+The receipt shows the local subtotal through the cutoff, the new provider
+amount, the revision ID and the selected period's balance. With a $10 limit,
+$9 locally estimated through 14:00, a $7.80 statement and $0.60 of later
+estimated usage, the remaining balance is $1.60. A $9.70 statement would put
+the balance $0.30 over its limit. The local ledger retains all request rows
+and the rate sheet continues to control future estimates.
+
+Resubmitting the same statement returns its revision. To revise an amount at
+the same cutoff, pass `--replace <current-revision-id>`. The latest cutoff for
+each account replaces the covered prefix, even if statements arrive out of
+order. A request written late uses its occurrence time. Known charges after
+the cutoff and charges on other accounts contribute separately.
+
+If the prefix contains unassigned rows, use `--whole-ledger` only when every
+local charge through that cutoff belongs to the stated account. A conflicting
+account prevents that declaration. A late row of uncertain coverage keeps
+its known cost in the balance and sets `coverage_complete` to false.
+
+A provider statement covers the entire account, including spend from other
+chats and outside applications. Chat and agent history show only recorded
+requests attributed to that chat or agent. The shared balance and its latest
+50 adjustment revisions are available to an authorized operator through
+`GET /api/cost/balance?period=day|month`. Back up
+`state/cost-checkpoints.sqlite3` alongside `state/costs.jsonl` when the
+daemon is stopped.
+
 ### Config UI
 
 - `/config/cost` → **Limits** tab: every flat `[cost].*` field

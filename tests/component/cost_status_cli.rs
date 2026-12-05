@@ -201,3 +201,75 @@ fn earlier_month_unpriced_usage_still_warns_after_day_rollover() {
     assert!(!stderr.contains("stale-model"));
     assert!(!stderr.contains("450 tokens uncosted"));
 }
+
+#[test]
+fn reconcile_is_durable_and_resubmitting_the_statement_preserves_request_rows() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    let state = dir.path().join("data/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let ledger = state.join("costs.jsonl");
+    let row = |hour, usd| {
+        usage_record_at(
+            "fixture",
+            10,
+            5,
+            usd,
+            Some(true),
+            Utc.with_ymd_and_hms(2024, 3, 4, hour, 0, 0).unwrap(),
+        )
+    };
+    std::fs::write(&ledger, format!("{}\n", row(14, 9.00))).unwrap();
+    let args = [
+        "cost",
+        "reconcile",
+        "--account",
+        "fixture",
+        "--day",
+        "2024-03-04",
+        "--through",
+        "2024-03-04T14:00:00Z",
+        "--currency",
+        "USD",
+        "--spent",
+        "7.80",
+        "--whole-ledger",
+    ];
+    let submit = |json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+        cmd.env("RUST_LOG", "off")
+            .arg("--config-dir")
+            .arg(dir.path())
+            .args(args);
+        if json {
+            cmd.arg("--json");
+        }
+        output_text(&cmd.output().unwrap()).0
+    };
+    let receipt: Value = serde_json::from_str(&submit(true)).unwrap();
+    assert!(
+        (receipt["revision"]["adjustment_at_entry_usd"]
+            .as_f64()
+            .unwrap()
+            + 1.20)
+            .abs()
+            < 1e-9
+    );
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&ledger)
+            .unwrap(),
+        "{}",
+        row(15, 0.60)
+    )
+    .unwrap();
+    let untouched = std::fs::read(&ledger).unwrap();
+    let next: Value = serde_json::from_str(&submit(true)).unwrap();
+    assert_eq!(receipt["revision"]["id"], next["revision"]["id"]);
+    assert_eq!(next["balance"]["adjustments"].as_array().unwrap().len(), 1);
+    assert!((next["balance"]["remaining_usd"].as_f64().unwrap() - 1.60).abs() < 1e-9);
+    assert!(submit(false).contains("Remaining USD 1.60"));
+    assert_eq!(std::fs::read(ledger).unwrap(), untouched);
+}

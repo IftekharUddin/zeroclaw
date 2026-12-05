@@ -1355,6 +1355,13 @@ Examples:
         doctor_command: Option<DoctorCommands>,
     },
 
+    /// Inspect and reconcile shared cost budgets.
+    #[cfg(feature = "agent-runtime")]
+    Cost {
+        #[command(subcommand)]
+        command: cost::CostCommand,
+    },
+
     /// Show system status (full details)
     Status {
         /// Output format: "exit-code" exits 0 if healthy, 1 otherwise (for Docker HEALTHCHECK)
@@ -10253,6 +10260,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         };
         return handle_oidc_command(oidc_command, &config).await;
     }
+    // A machine-readable receipt must reach stdout before the OTP enrollment prelude.
+    #[cfg(feature = "agent-runtime")]
+    if let Commands::Cost { command } = cli.command {
+        return cost::run(command, &config);
+    }
     // After normal config loading, usage does not write auth or OTP state.
     // Skip OTP enrollment so its URI cannot pollute --json stdout.
     #[cfg(feature = "agent-runtime")]
@@ -10433,6 +10445,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     match cli.command {
         Commands::Onboard { .. }
+        | Commands::Cost { .. }
         | Commands::Completions { .. }
         | Commands::MarkdownHelp
         | Commands::MarkdownSchema => {
@@ -12156,9 +12169,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             );
             if config.cost.enabled {
                 match cost::CostTracker::new(config.cost.clone(), &config.data_dir) {
-                    Ok(tracker) => match tracker.get_summary() {
-                        Ok(summary) => {
-                            let spent_today = format!("{:.4}", summary.daily_cost_usd);
+                    Ok(tracker) => match cost::status_balances(&tracker) {
+                        Ok((day, month)) => {
+                            let spent_today = format!("{:.4}", day.effective_spend_usd);
                             let daily_limit = format!("{:.2}", config.cost.daily_limit_usd);
                             let spent_today_fallback =
                                 format!("  Spent today:       ${spent_today} / ${daily_limit}");
@@ -12170,7 +12183,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     &spent_today_fallback
                                 )
                             );
-                            let spent_month = format!("{:.4}", summary.monthly_cost_usd);
+                            let spent_month = format!("{:.4}", month.effective_spend_usd);
                             let monthly_limit = format!("{:.2}", config.cost.monthly_limit_usd);
                             let spent_month_fallback =
                                 format!("  Spent this month:  ${spent_month} / ${monthly_limit}");

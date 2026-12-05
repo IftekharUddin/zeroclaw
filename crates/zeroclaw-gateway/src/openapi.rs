@@ -110,6 +110,7 @@ pub fn build_spec() -> serde_json::Value {
             "SlashOptionKindsResult": schema_value::<crate::api_skills::SlashOptionKindsResult>(),
             "StatusResponse": response_schema_value::<StatusResponse>(),
             "RequestHistoryPage": response_schema_value::<zeroclaw_config::cost::history::RequestHistoryPage>(),
+            "BudgetBalance": response_schema_value::<zeroclaw_config::cost::BudgetBalance>(),
             "OpenRouterCreditsResponse": schema_value::<crate::api::OpenRouterCreditsResponse>(),
             "InstalledPluginPackage": schema_value::<crate::api_plugins::InstalledPluginPackage>(),
             "AvailablePluginPackage": schema_value::<crate::api_plugins::AvailablePluginPackage>(),
@@ -259,6 +260,20 @@ pub fn build_spec() -> serde_json::Value {
                     "403": { "description": "Session read permission required" },
                     "404": { "description": "Conversation not available to this caller" },
                     "409": { "description": "Ledger snapshot changed; start a fresh request" }
+                }
+            }
+        },
+        "/api/cost/balance": {
+            "get": {
+                "tags": ["cost"],
+                "summary": "Read a shared budget balance and its latest checkpoint revisions",
+                "parameters": [{"name":"period","in":"query","required":true,"schema":{"type":"string","enum":["day","month"]}}],
+                "responses": {
+                    "200": {"description":"Shared UTC budget balance in USD.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/BudgetBalance"}}}},
+                    "204": {"description":"Tracking is disabled."},
+                    "401": {"description":"Requires an authenticated credential."},
+                    "403": {"description":"Requires permission to read shared costs."},
+                    "503": {"description":"The enabled cost tracker is unavailable."}
                 }
             }
         },

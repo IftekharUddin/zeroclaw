@@ -464,6 +464,7 @@ pub(crate) fn settle_provider_attempts(
         .map(|(index, attempt)| {
             let accepted = Some(index) == accepted_attempt;
             let id = attempt.id;
+            let billing_account = attempt.billing_account().map(str::to_owned);
             let (usage, evidence) = attempt.into_ledger_usage(
                 turn_id.clone(),
                 accepted,
@@ -499,6 +500,7 @@ pub(crate) fn settle_provider_attempts(
                     usage,
                     accepted && evidence.observed.input,
                     Some((id, evidence)),
+                    billing_account.as_deref(),
                 );
             }
             summary
@@ -518,6 +520,7 @@ fn record_tool_loop_cost_usage_inner(
         usage,
         updates_context_window_fill,
         None,
+        None,
     )
 }
 
@@ -526,6 +529,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
     model: &str,
     usage: &zeroclaw_providers::traits::TokenUsage,
     updates_context_window_fill: bool,
+    billing_account: Option<&str>,
     live_override: Option<ModelRates>,
 ) -> Option<(u64, f64)> {
     let (mut cost_usage, unpriced) = price_usage(model_provider_name, model, usage, live_override)?;
@@ -548,6 +552,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
         cost_usage,
         updates_context_window_fill,
         None,
+        billing_account,
     );
     Some(result)
 }
@@ -558,6 +563,7 @@ fn record_settled_usage(
     cost_usage: CostTokenUsage,
     updates_context_window_fill: bool,
     attempt: Option<(uuid::Uuid, zeroclaw_config::cost::AttemptEvidence)>,
+    billing_account: Option<&str>,
 ) {
     let accumulator = TOOL_LOOP_TURN_USAGE
         .try_with(Clone::clone)
@@ -588,12 +594,14 @@ fn record_settled_usage(
             None,
             conversation_id,
             attempt,
+            billing_account,
         ),
-        None => tracker.record_usage_attributed(
+        None => tracker.record_usage_for_account(
             cost_usage,
             ctx.agent_alias.as_deref(),
             None,
             conversation_id,
+            billing_account,
         ),
     };
     if let Err(error) = result {
@@ -1929,6 +1937,7 @@ mod tests {
                     "live-write-model",
                     &usage,
                     true,
+                    None,
                     Some(live),
                 )
             }))

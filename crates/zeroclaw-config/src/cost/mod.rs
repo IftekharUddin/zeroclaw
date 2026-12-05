@@ -1,7 +1,10 @@
 pub mod history;
 pub mod tracker;
 pub mod types;
-pub use tracker::{CostTracker, SubtreeSpend};
+pub use tracker::{
+    Adjustment, BudgetBalance, BudgetPeriod, CostTracker, ReconcileRequest, ReconciliationReceipt,
+    ReportedUsd, SubtreeSpend,
+};
 pub use types::*;
 
 /// Upper bound for any configured or discovered USD cost rate.

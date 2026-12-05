@@ -20,6 +20,7 @@ tokio::task_local! {
 
 #[derive(Debug)]
 struct RouteIdentity {
+    billing_account: Option<String>,
     provider_ref: String,
     model: String,
 }
@@ -56,6 +57,7 @@ pub(crate) struct DispatchNodeId(usize);
 struct Node {
     id: uuid::Uuid,
     occurred_at: chrono::DateTime<chrono::Utc>,
+    billing_account: Option<String>,
     parent: Option<DispatchNodeId>,
     provider_ref: String,
     model: String,
@@ -132,6 +134,7 @@ impl CallAccountingCollector {
             .zip(1u32..)
             .map(|(node, attempt_ordinal)| AccountedAttempt {
                 id: node.id,
+                billing_account: node.billing_account,
                 call_id,
                 attempt_ordinal,
                 occurred_at: node.occurred_at,
@@ -215,16 +218,23 @@ impl AttemptLease {
                 let route = ROUTE_STACK
                     .try_with(|routes| {
                         routes.borrow().iter().rev().find_map(|(route_key, route)| {
-                            (*route_key == key)
-                                .then(|| (route.provider_ref.clone(), route.model.clone()))
+                            (*route_key == key).then(|| {
+                                (
+                                    route.provider_ref.clone(),
+                                    route.model.clone(),
+                                    route.billing_account.clone(),
+                                )
+                            })
                         })
                     })
                     .ok()
                     .flatten();
-                let (provider_ref, model) = route.unwrap_or((provider_ref, model));
+                let (provider_ref, model, billing_account) =
+                    route.unwrap_or((provider_ref, model, None));
                 state.nodes.push(Node {
                     id: uuid::Uuid::new_v4(),
                     occurred_at: chrono::Utc::now(),
+                    billing_account,
                     parent,
                     provider_ref,
                     model,
@@ -336,6 +346,7 @@ impl AttemptLease {
 }
 
 pub(crate) fn exact_route_future<F>(
+    billing_account: Option<String>,
     provider_ref: String,
     model: String,
     future: F,
@@ -345,6 +356,7 @@ where
 {
     let mut future = Box::pin(future);
     let route = Arc::new(RouteIdentity {
+        billing_account,
         provider_ref,
         model,
     });
@@ -363,6 +375,7 @@ where
 }
 
 pub(crate) fn exact_route_stream<T>(
+    billing_account: Option<String>,
     provider_ref: String,
     model: String,
     stream: futures_util::stream::BoxStream<'static, T>,
@@ -372,6 +385,7 @@ where
 {
     let mut stream = stream;
     let route = Arc::new(RouteIdentity {
+        billing_account,
         provider_ref,
         model,
     });

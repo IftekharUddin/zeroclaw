@@ -88,12 +88,18 @@ pub struct AccountedAttempt {
     pub call_id: uuid::Uuid,
     pub attempt_ordinal: u32,
     pub occurred_at: chrono::DateTime<chrono::Utc>,
+    billing_account: Option<String>,
     provider_ref: String,
     model: String,
     outcome: AttemptUsageOutcome,
 }
 
 impl AccountedAttempt {
+    /// Account bound to the physical profile selected for this leaf.
+    pub fn billing_account(&self) -> Option<&str> {
+        self.billing_account.as_deref()
+    }
+
     #[must_use]
     pub fn provider_ref(&self) -> &str {
         &self.provider_ref
@@ -504,7 +510,7 @@ pub fn with_exact_dispatch_route<F>(
 where
     F: Future,
 {
-    accounting::exact_route_future(provider_ref, model, future)
+    accounting::exact_route_future(None, provider_ref, model, future)
 }
 
 pub(crate) fn stream_with_exact_dispatch_route<T>(
@@ -515,7 +521,7 @@ pub(crate) fn stream_with_exact_dispatch_route<T>(
 where
     T: Send + 'static,
 {
-    accounting::exact_route_stream(provider_ref, model, stream)
+    accounting::exact_route_stream(None, provider_ref, model, stream)
 }
 
 /// Wraps a model provider so every call opens the correct

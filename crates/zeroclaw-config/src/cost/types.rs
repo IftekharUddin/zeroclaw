@@ -252,6 +252,9 @@ pub struct AttemptEvidence {
 pub struct CostRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<AttemptEvidence>,
+    /// Operator-defined account of the physical serving profile at request time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_account: Option<String>,
     /// Unique identifier
     pub id: String,
     /// Token usage details
@@ -325,6 +328,7 @@ impl CostRecord {
     /// Create a new cost record without agent attribution.
     pub fn new(session_id: impl Into<String>, usage: TokenUsage) -> Self {
         Self {
+            billing_account: None,
             id: uuid::Uuid::new_v4().to_string(),
             attempt: None,
             usage,
@@ -342,6 +346,7 @@ impl CostRecord {
         usage: TokenUsage,
     ) -> Self {
         Self {
+            billing_account: None,
             id: uuid::Uuid::new_v4().to_string(),
             attempt: None,
             usage,
@@ -360,6 +365,7 @@ impl CostRecord {
         usage: TokenUsage,
     ) -> Self {
         Self {
+            billing_account: None,
             id: uuid::Uuid::new_v4().to_string(),
             attempt: None,
             usage,

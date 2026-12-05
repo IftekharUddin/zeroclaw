@@ -1,9 +1,9 @@
 use super::AnthropicRefusalError;
 use super::ModelProvider;
 use super::dispatch::{
-    AcceptedRoute, AccountedCallReport, ProviderDispatch, current_dispatch_billable_usage,
-    mark_current_dispatch_composite, stream_as_dispatch_composite,
-    stream_with_exact_dispatch_route, with_exact_dispatch_route,
+    AcceptedRoute, AccountedCallReport, ProviderDispatch,
+    accounting::{exact_route_future, exact_route_stream},
+    current_dispatch_billable_usage, mark_current_dispatch_composite, stream_as_dispatch_composite,
 };
 use super::safeguard_notice::{
     SafeguardFallbackKind, SafeguardFallbackNotice, commit_safeguard_fallback,
@@ -1981,6 +1981,7 @@ impl ReliableModelProviderEntryProvider {
 }
 
 pub(crate) struct ReliableModelProviderEntry {
+    billing_account: Option<String>,
     display_name: String,
     /// Exact configured candidate identity used for fallback attribution.
     ///
@@ -1992,6 +1993,11 @@ pub(crate) struct ReliableModelProviderEntry {
 }
 
 impl ReliableModelProviderEntry {
+    pub(crate) fn with_billing_account(mut self, account: Option<&str>) -> Self {
+        self.billing_account = account.map(str::to_owned);
+        self
+    }
+
     pub(crate) fn new(
         display_name: impl Into<String>,
         cooldown_key: impl Into<String>,
@@ -1999,6 +2005,7 @@ impl ReliableModelProviderEntry {
     ) -> Self {
         let display_name = display_name.into();
         Self {
+            billing_account: None,
             candidate_name: display_name.clone(),
             display_name,
             cooldown_key: cooldown_key.into(),
@@ -2013,6 +2020,7 @@ impl ReliableModelProviderEntry {
         provider: Box<dyn ModelProvider>,
     ) -> Self {
         Self {
+            billing_account: None,
             display_name: display_name.into(),
             candidate_name: candidate_name.into(),
             cooldown_key: cooldown_key.into(),
@@ -2033,6 +2041,7 @@ impl ReliableModelProviderEntry {
     ) -> Self {
         let cooldown_key = cooldown_key.into();
         Self {
+            billing_account: None,
             display_name: display_name.into(),
             candidate_name: cooldown_key.clone(),
             cooldown_key,
@@ -2055,6 +2064,7 @@ impl ReliableModelProviderEntry {
     ) -> Self {
         let cooldown_key = cooldown_key.into();
         Self {
+            billing_account: None,
             display_name: display_name.into(),
             candidate_name: cooldown_key.clone(),
             cooldown_key,
@@ -2598,7 +2608,8 @@ impl ModelProvider for ReliableModelProvider {
 
                 for attempt in 0..=self.max_retries {
                     commit_safeguard_fallback(None);
-                    match with_exact_dispatch_route(
+                    match exact_route_future(
+                        entry.billing_account.clone(),
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
                         ProviderDispatch::from_ref(entry.provider()).chat_with_system(
@@ -2904,7 +2915,8 @@ impl ModelProvider for ReliableModelProvider {
 
                 for attempt in 0..=self.max_retries {
                     commit_safeguard_fallback(None);
-                    match with_exact_dispatch_route(
+                    match exact_route_future(
+                        entry.billing_account.clone(),
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
                         ProviderDispatch::from_ref(entry.provider()).chat_with_history(
@@ -3353,7 +3365,8 @@ impl ModelProvider for ReliableModelProvider {
 
                 for attempt in 0..=retry_limit {
                     commit_safeguard_fallback(None);
-                    match with_exact_dispatch_route(
+                    match exact_route_future(
+                        entry.billing_account.clone(),
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
                         ProviderDispatch::from_ref(entry.provider()).chat_with_tools(
@@ -3739,7 +3752,8 @@ impl ModelProvider for ReliableModelProvider {
                         tools: request.tools,
                         thinking: request.thinking,
                     };
-                    match with_exact_dispatch_route(
+                    match exact_route_future(
+                        entry.billing_account.clone(),
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
                         ProviderDispatch::from_ref(entry.provider()).chat_with_tool_round_policy(
@@ -4123,7 +4137,8 @@ impl ModelProvider for ReliableModelProvider {
                 tools: request.tools,
                 thinking: request.thinking,
             };
-            let stream = stream_with_exact_dispatch_route(
+            let stream = exact_route_stream(
+                entry.billing_account.clone(),
                 entry.cooldown_key.clone(),
                 served_model.clone(),
                 ProviderDispatch::from_ref(model_provider).stream_chat_with_tool_round_policy(
@@ -4226,7 +4241,8 @@ impl ModelProvider for ReliableModelProvider {
 
             // For streaming, we attempt once and propagate errors
             // The caller can retry the entire request if needed
-            let stream = stream_with_exact_dispatch_route(
+            let stream = exact_route_stream(
+                entry.billing_account.clone(),
                 entry.cooldown_key.clone(),
                 served_model.clone(),
                 ProviderDispatch::from_ref(model_provider).stream_chat_with_system(
@@ -4312,7 +4328,8 @@ impl ModelProvider for ReliableModelProvider {
                 entry.candidate_name(),
             );
 
-            let stream = stream_with_exact_dispatch_route(
+            let stream = exact_route_stream(
+                entry.billing_account.clone(),
                 entry.cooldown_key.clone(),
                 served_model.clone(),
                 ProviderDispatch::from_ref(model_provider).stream_chat_with_history(
@@ -6311,7 +6328,8 @@ mod tests {
                     Box::new(UsagePersistentEmptyMock {
                         calls: Arc::new(AtomicUsize::new(0)),
                     }) as Box<dyn ModelProvider>,
-                ),
+                )
+                .with_billing_account(Some("primary_account")),
                 ReliableModelProviderEntry::new_pinned(
                     "backup-display",
                     "anthropic.backup",
@@ -6323,7 +6341,8 @@ mod tests {
                         response: "recovered",
                         error: "unused",
                     }) as Box<dyn ModelProvider>,
-                ),
+                )
+                .with_billing_account(Some("backup_account")),
             ],
             0,
             1,
@@ -6350,6 +6369,13 @@ mod tests {
                 .as_deref(),
             Some("recovered")
         );
+        let accounts: Vec<_> = outcome
+            .accounting
+            .attempts()
+            .iter()
+            .map(|a| a.billing_account())
+            .collect();
+        assert_eq!(accounts, [Some("primary_account"), Some("backup_account")]);
         assert_eq!(outcome.accounting.rejected_attempts().len(), 1);
         let rejected = &outcome.accounting.rejected_attempts()[0];
         assert_eq!(rejected.provider_ref(), "openai.primary");

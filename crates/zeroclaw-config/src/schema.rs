@@ -970,6 +970,12 @@ pub enum CacheTtl {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models"]
 pub struct ModelProviderConfig {
+    /// Local billing-account alias for reconciling this profile's charges. Use the same alias
+    /// for every profile billed to the same provider account or project.
+    #[tab(Connection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_account: Option<String>,
+
     /// Secret API token for this model_provider. Grab it from the model_provider's dashboard (OpenAI platform, Anthropic console, OpenRouter keys page, etc.). Stored encrypted in config.toml, with the key in `.secret_key` beside it (plaintext if `secrets.encrypt = false`). Set it with `zeroclaw config set` rather than pasting it into the file, and keep `.secret_key` out of version control.
     #[secret]
     #[credential_class = "encrypted_secret"]
@@ -26226,6 +26232,15 @@ impl Config {
 
         for (type_key, alias_key, profile) in self.providers.models.iter_entries() {
             let profile_name = format!("{type_key}.{alias_key}");
+            if let Some(account) = &profile.billing_account
+                && let Err(error) = crate::helpers::validate_alias_key(account)
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("providers.models.{profile_name}.billing_account"),
+                    "providers.models.{profile_name}.billing_account: {error}"
+                );
+            }
 
             let has_uri = profile
                 .uri

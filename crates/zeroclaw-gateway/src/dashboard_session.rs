@@ -2741,6 +2741,70 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "Config:Read only");
     }
 
+    #[tokio::test]
+    async fn shared_budget_balance_requires_an_independent_cost_read_grant() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        use zeroclaw_config::cost::CostTracker;
+        for granted in [false, true] {
+            let server = idp(&["ops"], "gw").await;
+            let mut config = sign_in_config(&server.uri());
+            config.cost.enabled = true;
+            if granted {
+                config
+                    .permission_profiles
+                    .get_mut("config-reader")
+                    .unwrap()
+                    .grants
+                    .insert(Resource::Cost, vec![Verb::Read]);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let tracker = CostTracker::new(config.cost.clone(), tmp.path()).unwrap();
+            let fixture = fixture(config);
+            let signed_in = sign_in(&fixture, &server).await;
+            let state = AppState {
+                cost_tracker: Some(Arc::new(tracker)),
+                ..fixture.state.clone()
+            };
+            let router = Router::new()
+                .route(
+                    "/api/cost/balance",
+                    get(crate::api::handle_api_cost_balance),
+                )
+                .with_state(state.clone())
+                .layer(axum::middleware::from_fn_with_state(
+                    DashboardLayer {
+                        state,
+                        auth: Arc::clone(&fixture.auth),
+                    },
+                    layer,
+                ));
+            let result = send(
+                &router,
+                request(
+                    "GET",
+                    "/api/cost/balance?period=month",
+                    loopback(),
+                    &[
+                        ("cookie", &signed_in.cookie_header()),
+                        ("sec-fetch-site", "same-origin"),
+                    ],
+                ),
+            )
+            .await;
+            if granted {
+                assert_eq!(result.status(), StatusCode::OK);
+                let body = json(result).await;
+                assert_eq!(body["scope"], "shared");
+                assert!(body["remaining_usd"].is_number());
+            } else {
+                assert_eq!(result.status(), StatusCode::FORBIDDEN);
+                let body = json(result).await;
+                assert!(body.get("remaining_usd").is_none());
+                assert!(body.get("adjustments").is_none());
+            }
+        }
+    }
+
     /// The session tells the dashboard whether the account may read config,
     /// and that answer is the config routes' own: an administrator and a
     /// config reader get the pages, an account with other grants does not.

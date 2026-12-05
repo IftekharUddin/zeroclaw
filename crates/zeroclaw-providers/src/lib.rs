@@ -1680,6 +1680,7 @@ fn push_pinned_entries(
     primary_model_override: Option<&str>,
 ) {
     let entry = config.providers.models.find(family, alias);
+    let billing_account = entry.and_then(|p| p.billing_account.as_deref());
     let primary_model = primary_model_override
         .and_then(|model| {
             let trimmed = model.trim();
@@ -1690,34 +1691,43 @@ fn push_pinned_entries(
     let cooldown_key = format!("{family}.{alias}");
 
     let Some(primary_model) = primary_model else {
-        out.push(ReliableModelProviderEntry::new_with_candidate(
-            family,
-            cooldown_key.clone(),
-            cooldown_key,
-            built,
-        ));
+        out.push(
+            ReliableModelProviderEntry::new_with_candidate(
+                family,
+                cooldown_key.clone(),
+                cooldown_key,
+                built,
+            )
+            .with_billing_account(billing_account),
+        );
         return;
     };
 
     let built: std::sync::Arc<dyn ModelProvider> = std::sync::Arc::from(built);
-    out.push(ReliableModelProviderEntry::new_pinned(
-        family,
-        cooldown_key.clone(),
-        alias,
-        primary_model,
-        Box::new(std::sync::Arc::clone(&built)),
-    ));
+    out.push(
+        ReliableModelProviderEntry::new_pinned(
+            family,
+            cooldown_key.clone(),
+            alias,
+            primary_model,
+            Box::new(std::sync::Arc::clone(&built)),
+        )
+        .with_billing_account(billing_account),
+    );
     for model in extra_models {
         if model.trim().is_empty() || model == primary_model {
             continue;
         }
-        out.push(ReliableModelProviderEntry::new_pinned(
-            family,
-            cooldown_key.clone(),
-            alias,
-            model,
-            Box::new(std::sync::Arc::clone(&built)),
-        ));
+        out.push(
+            ReliableModelProviderEntry::new_pinned(
+                family,
+                cooldown_key.clone(),
+                alias,
+                model,
+                Box::new(std::sync::Arc::clone(&built)),
+            )
+            .with_billing_account(billing_account),
+        );
     }
 }
 
