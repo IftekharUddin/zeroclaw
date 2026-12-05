@@ -1020,6 +1020,98 @@ impl OpenAiCompatibleModelProvider {
         (result, true)
     }
 
+    fn client_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(ua) = self.user_agent.as_deref()
+            && let Ok(value) = HeaderValue::from_str(ua)
+        {
+            headers.insert(USER_AGENT, value);
+        }
+        for (key, value) in &self.extra_headers {
+            match (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                (Ok(name), Ok(val)) => {
+                    headers.insert(name, val);
+                }
+                _ => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"header": key})),
+                        "Skipping invalid extra header name or value"
+                    );
+                }
+            }
+        }
+        headers
+    }
+
+    fn generation_client(
+        &self,
+        budget: Option<&crate::dispatch::budget::SendBudget>,
+        model: Option<&str>,
+        streaming: bool,
+    ) -> anyhow::Result<(Client, bool)> {
+        if !budget.is_some_and(|budget| budget.requires_single_post(model)) {
+            return Ok((
+                if streaming {
+                    self.streaming_http_client()
+                } else {
+                    self.http_client()
+                },
+                false,
+            ));
+        }
+        // An application-level admission covers exactly one generation POST.
+        // A 307/308 or a transparent transport replay would bypass the gate.
+        let builder = Client::builder()
+            .default_headers(self.client_headers())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        let builder = if streaming {
+            builder.read_timeout(super::stream_idle_timeout(self.timeout_secs).duration())
+        } else {
+            builder.timeout(std::time::Duration::from_secs(self.timeout_secs))
+        };
+        let builder = self.add_tls_cert_to_builder(builder);
+        let client = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            builder,
+            "model_provider.compatible",
+        )
+        .build()?;
+        Ok((client, true))
+    }
+
+    fn admit_generation_send(
+        &self,
+        builder: reqwest::RequestBuilder,
+        budget: Option<&crate::dispatch::budget::SendBudget>,
+        wire_model: Option<&str>,
+        single_post: bool,
+    ) -> anyhow::Result<impl std::future::Future<Output = reqwest::Result<reqwest::Response>>> {
+        // A request builder can retain a local URL, header or serialization
+        // error. Only a request the HTTP client can execute needs a receipt.
+        let (client, request) = builder.build_split();
+        let request = request?;
+        if let Some(budget) = budget {
+            budget.check_wire(&self.alias, wire_model, single_post)?;
+        }
+        Ok(async move {
+            let submitted = budget.map(|budget| (budget, request.url().clone()));
+            let response = client.execute(request).await?;
+            if let Some((budget, initial_url)) = submitted
+                && response.url() != &initial_url
+            {
+                budget.observe_redirect();
+            }
+            Ok(response)
+        })
+    }
+
     fn http_client(&self) -> Client {
         let timeout = self.timeout_secs;
         let has_user_agent = self.user_agent.is_some();
@@ -1031,35 +1123,7 @@ impl OpenAiCompatibleModelProvider {
         let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
 
         if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
-            let mut headers = HeaderMap::new();
-            if let Some(ua) = self.user_agent.as_deref()
-                && let Ok(value) = HeaderValue::from_str(ua)
-            {
-                headers.insert(USER_AGENT, value);
-            }
-            for (key, value) in &self.extra_headers {
-                match (
-                    reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    (Ok(name), Ok(val)) => {
-                        headers.insert(name, val);
-                    }
-                    _ => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"header": key})),
-                            "Skipping invalid extra header name or value"
-                        );
-                    }
-                }
-            }
-
+            let headers = self.client_headers();
             let builder = Client::builder()
                 .timeout(std::time::Duration::from_secs(timeout))
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -1110,35 +1174,7 @@ impl OpenAiCompatibleModelProvider {
             .as_secs();
 
         if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
-            let mut headers = HeaderMap::new();
-            if let Some(ua) = self.user_agent.as_deref()
-                && let Ok(value) = HeaderValue::from_str(ua)
-            {
-                headers.insert(USER_AGENT, value);
-            }
-            for (key, value) in &self.extra_headers {
-                match (
-                    reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    (Ok(name), Ok(val)) => {
-                        headers.insert(name, val);
-                    }
-                    _ => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"header": key})),
-                            "Skipping invalid extra header name or value"
-                        );
-                    }
-                }
-            }
-
+            let headers = self.client_headers();
             let mut builder = Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
@@ -1545,7 +1581,7 @@ impl OpenAiCompatibleModelProvider {
             .collect();
 
         let shape = self.resolve_request_shape(model, thinking, temperature, self.max_tokens);
-        let request = ApiChatRequest {
+        let mut request = ApiChatRequest {
             model: model.to_string(),
             messages: api_messages,
             temperature: shape.temperature,
@@ -1569,21 +1605,21 @@ impl OpenAiCompatibleModelProvider {
         // provider docs describe this usage-capture boundary.
 
         let url = self.chat_completions_url();
-        let response = match self
-            .apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&request),
-                credential.as_deref(),
-            )?)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(chat_error) => return Err(chat_error.into()),
-        };
+        let budget = crate::dispatch::budget::SendBudget::capture();
+        request.resolve_wire_model()?;
+        let wire_model = Some(request.model.as_str());
+        let (client, single_post) = self.generation_client(budget.as_ref(), wire_model, false)?;
+        let http_request = self.apply_opencode_session_header(
+            self.apply_auth_header(client.post(&url).json(&request), credential.as_deref())?,
+        );
+        let send =
+            self.admit_generation_send(http_request, budget.as_ref(), wire_model, single_post)?;
+        let response = send.await?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await?;
+            UsageInfo::observe_rejected(budget.as_ref(), &body);
             return Err(provider_http_error(&self.name, status, &body));
         }
 
@@ -1804,6 +1840,25 @@ struct ApiChatRequest {
     extra_body: Option<serde_json::Value>,
 }
 
+impl ApiChatRequest {
+    /// Give the wire and the ledger a single model when provider_extra
+    /// overrides it. Serializing both keys leaves the choice to a JSON parser.
+    fn resolve_wire_model(&mut self) -> anyhow::Result<()> {
+        if let Some(model) = self
+            .extra_body
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|fields| fields.remove("model"))
+        {
+            let serde_json::Value::String(model) = model else {
+                anyhow::bail!("a generation model override must be a string")
+            };
+            self.model = model;
+        }
+        Ok(())
+    }
+}
+
 /// OpenAI-compatible `stream_options.include_usage` toggle.
 /// When set with streaming, providers emit a final SSE chunk carrying usage
 /// counts (prompt_tokens / completion_tokens) so the agent can populate cost
@@ -2006,6 +2061,18 @@ fn deserialize_reported_charge<'de, D: serde::Deserializer<'de>>(
 }
 
 impl UsageInfo {
+    fn observe_rejected(budget: Option<&crate::dispatch::budget::SendBudget>, body: &str) {
+        #[derive(Deserialize)]
+        struct ErrorResponse {
+            usage: UsageInfo,
+        }
+        if let Some(budget) = budget
+            && let Ok(response) = serde_json::from_str::<ErrorResponse>(body)
+        {
+            budget.observe_rejected(response.usage.into_provider_usage());
+        }
+    }
+
     /// Only OpenRouter defines these fields as its USD charge and prompt writes.
     pub(super) fn into_openrouter_usage(self) -> zeroclaw_api::model_provider::TokenUsage {
         let charge = self.cost;
@@ -4230,6 +4297,10 @@ impl OpenAiCompatibleModelProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAiCompatibleModelProvider {
+    fn forwards_budget_admission(&self) -> bool {
+        true
+    }
+
     fn supports_exact_request_replay(
         &self,
         request: ProviderChatRequest<'_>,
@@ -4526,7 +4597,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             });
         }
 
-        let request = ApiChatRequest {
+        let mut request = ApiChatRequest {
             model: model.to_string(),
             messages,
             temperature,
@@ -4549,23 +4620,21 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let url = self.chat_completions_url();
 
-        let response = match self
-            .apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&request),
-                credential.as_deref(),
-            )?)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(chat_error) => {
-                return Err(chat_error.into());
-            }
-        };
+        let budget = crate::dispatch::budget::SendBudget::capture();
+        request.resolve_wire_model()?;
+        let wire_model = Some(request.model.as_str());
+        let (client, single_post) = self.generation_client(budget.as_ref(), wire_model, false)?;
+        let http_request = self.apply_opencode_session_header(
+            self.apply_auth_header(client.post(&url).json(&request), credential.as_deref())?,
+        );
+        let send =
+            self.admit_generation_send(http_request, budget.as_ref(), wire_model, single_post)?;
+        let response = send.await?;
 
         if !response.status().is_success() {
             let status = response.status();
             let error = response.text().await?;
+            UsageInfo::observe_rejected(budget.as_ref(), &error);
             return Err(provider_http_error(&self.name, status, &error));
         }
 
@@ -4650,14 +4719,16 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let url = self.chat_completions_url();
         let response = loop {
-            let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
-                    self.http_client().post(&url).json(&payload),
-                    credential.as_deref(),
-                )?)
-                .send()
-                .await
-            {
+            let budget = crate::dispatch::budget::SendBudget::capture();
+            let wire_model = payload.get("model").and_then(serde_json::Value::as_str);
+            let (client, single_post) =
+                self.generation_client(budget.as_ref(), wire_model, false)?;
+            let http_request = self.apply_opencode_session_header(
+                self.apply_auth_header(client.post(&url).json(&payload), credential.as_deref())?,
+            );
+            let send =
+                self.admit_generation_send(http_request, budget.as_ref(), wire_model, single_post)?;
+            let response = match send.await {
                 Ok(response) => response,
                 Err(error) if exact_request_replay => return Err(error.into()),
                 Err(error) => {
@@ -4685,6 +4756,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
             let status = response.status();
             let error = response.text().await?;
+            UsageInfo::observe_rejected(budget.as_ref(), &error);
             if !exact_request_replay
                 && tools_count > 0
                 && super::rejects_tools_with_reasoning_effort(status, &error)
@@ -4794,23 +4866,23 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let url = self.chat_completions_url();
         let response = loop {
-            let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
-                    self.http_client().post(&url).json(&payload),
-                    credential.as_deref(),
-                )?)
-                .send()
-                .await
-            {
-                Ok(response) => response,
-                Err(chat_error) => return Err(chat_error.into()),
-            };
+            let budget = crate::dispatch::budget::SendBudget::capture();
+            let wire_model = payload.get("model").and_then(serde_json::Value::as_str);
+            let (client, single_post) =
+                self.generation_client(budget.as_ref(), wire_model, false)?;
+            let http_request = self.apply_opencode_session_header(
+                self.apply_auth_header(client.post(&url).json(&payload), credential.as_deref())?,
+            );
+            let send =
+                self.admit_generation_send(http_request, budget.as_ref(), wire_model, single_post)?;
+            let response = send.await?;
             if response.status().is_success() {
                 break response;
             }
 
             let status = response.status();
             let error = response.text().await?;
+            UsageInfo::observe_rejected(budget.as_ref(), &error);
             let sanitized = super::sanitize_api_error(&error);
 
             if !exact_request_replay
@@ -4934,7 +5006,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
+        let (activate, activation) =
+            tokio::sync::oneshot::channel::<Option<crate::dispatch::budget::SendBudget>>();
         let handle = ::zeroclaw_spawn::spawn!(async move {
+            let Ok(budget) = activation.await else { return };
             let normalized = match provider
                 .normalize_messages_for_upstream(&messages_owned)
                 .await
@@ -5048,7 +5123,19 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             }
 
             let url = provider.chat_completions_url();
-            let client = provider.streaming_http_client();
+            let (client, single_post) = match provider.generation_client(
+                budget.as_ref(),
+                payload.get("model").and_then(serde_json::Value::as_str),
+                true,
+            ) {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::Terminal(error.into_boxed_dyn_error())))
+                        .await;
+                    return;
+                }
+            };
             let idle_timeout = super::stream_idle_timeout(provider.timeout_secs);
             let auth_header = provider.auth_header.clone();
             let credential = match provider.resolve_credential().await {
@@ -5083,7 +5170,22 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     req_builder = req_builder.header(OPENCODE_SESSION_HEADER, session);
                 }
 
-                let response = match req_builder.send().await {
+                let wire_model = payload.get("model").and_then(serde_json::Value::as_str);
+                let send = match provider.admit_generation_send(
+                    req_builder,
+                    budget.as_ref(),
+                    wire_model,
+                    single_post,
+                ) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        let _ = tx
+                            .send(Err(StreamError::Terminal(error.into_boxed_dyn_error())))
+                            .await;
+                        return;
+                    }
+                };
+                let response = match send.await {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = tx
@@ -5111,6 +5213,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     Ok(text) => text,
                     Err(_) => format!("HTTP error: {}", status),
                 };
+                UsageInfo::observe_rejected(budget.as_ref(), &error);
                 if !exact_request_replay
                     && tools_count > 0
                     && super::rejects_tools_with_reasoning_effort(status, &error)
@@ -5156,10 +5259,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         });
 
         let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        let output = stream::unfold((rx, guard), |(mut rx, guard)| async move {
             rx.recv().await.map(|event| (event, (rx, guard)))
         })
-        .boxed()
+        .boxed();
+        crate::dispatch::budget::activate_stream(activate, output)
     }
 
     fn stream_chat_with_system(
@@ -5184,7 +5288,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Use a channel to bridge the async HTTP response to the stream
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let (activate, activation) =
+            tokio::sync::oneshot::channel::<Option<crate::dispatch::budget::SendBudget>>();
         let handle = ::zeroclaw_spawn::spawn!(async move {
+            let Ok(budget) = activation.await else { return };
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
             // remote-vs-local file path problem.
@@ -5233,7 +5340,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 });
             }
 
-            let request = ApiChatRequest {
+            let mut request = ApiChatRequest {
                 model: model.clone(),
                 messages,
                 temperature,
@@ -5256,7 +5363,25 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // `StreamEvent::Usage`.
 
             let url = provider.chat_completions_url();
-            let client = provider.streaming_http_client();
+            if let Err(error) = request.resolve_wire_model() {
+                let _ = tx
+                    .send(Err(StreamError::ModelProvider(error.to_string())))
+                    .await;
+                return;
+            }
+            let (client, single_post) = match provider.generation_client(
+                budget.as_ref(),
+                Some(request.model.as_str()),
+                true,
+            ) {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::Terminal(error.into_boxed_dyn_error())))
+                        .await;
+                    return;
+                }
+            };
             let idle_timeout = super::stream_idle_timeout(provider.timeout_secs);
             let auth_header = provider.auth_header.clone();
             let credential = match provider.resolve_credential().await {
@@ -5296,7 +5421,21 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             }
 
             // Send request
-            let response = match req_builder.send().await {
+            let send = match provider.admit_generation_send(
+                req_builder,
+                budget.as_ref(),
+                Some(request.model.as_str()),
+                single_post,
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::Terminal(error.into_boxed_dyn_error())))
+                        .await;
+                    return;
+                }
+            };
+            let response = match send.await {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx
@@ -5320,6 +5459,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     Ok(e) => e,
                     Err(_) => format!("HTTP error: {}", status),
                 };
+                UsageInfo::observe_rejected(budget.as_ref(), &error);
                 let _ = tx.send(Err(streaming_api_error(status, &error))).await;
                 return;
             }
@@ -5335,10 +5475,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         // Convert channel receiver to stream
         let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        let output = stream::unfold((rx, guard), |(mut rx, guard)| async move {
             rx.recv().await.map(|chunk| (chunk, (rx, guard)))
         })
-        .boxed()
+        .boxed();
+        crate::dispatch::budget::activate_stream(activate, output)
     }
 
     fn stream_chat_with_history(
@@ -5360,7 +5501,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let (activate, activation) =
+            tokio::sync::oneshot::channel::<Option<crate::dispatch::budget::SendBudget>>();
         let handle = ::zeroclaw_spawn::spawn!(async move {
+            let Ok(budget) = activation.await else { return };
             let normalized = match provider
                 .normalize_messages_for_upstream(&messages_owned)
                 .await
@@ -5387,7 +5531,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 })
                 .collect();
 
-            let request = ApiChatRequest {
+            let mut request = ApiChatRequest {
                 model: model.clone(),
                 messages: api_messages,
                 temperature,
@@ -5410,7 +5554,25 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // `StreamEvent::Usage`.
 
             let url = provider.chat_completions_url();
-            let client = provider.streaming_http_client();
+            if let Err(error) = request.resolve_wire_model() {
+                let _ = tx
+                    .send(Err(StreamError::ModelProvider(error.to_string())))
+                    .await;
+                return;
+            }
+            let (client, single_post) = match provider.generation_client(
+                budget.as_ref(),
+                Some(request.model.as_str()),
+                true,
+            ) {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::Terminal(error.into_boxed_dyn_error())))
+                        .await;
+                    return;
+                }
+            };
             let idle_timeout = super::stream_idle_timeout(provider.timeout_secs);
             let auth_header = provider.auth_header.clone();
             let credential = match provider.resolve_credential().await {
@@ -5443,7 +5605,21 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 req_builder = req_builder.header(OPENCODE_SESSION_HEADER, session);
             }
 
-            let response = match req_builder.send().await {
+            let send = match provider.admit_generation_send(
+                req_builder,
+                budget.as_ref(),
+                Some(request.model.as_str()),
+                single_post,
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::Terminal(error.into_boxed_dyn_error())))
+                        .await;
+                    return;
+                }
+            };
+            let response = match send.await {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx
@@ -5466,6 +5642,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     Ok(e) => e,
                     Err(_) => format!("HTTP error: {}", status),
                 };
+                UsageInfo::observe_rejected(budget.as_ref(), &error);
                 let _ = tx.send(Err(streaming_api_error(status, &error))).await;
                 return;
             }
@@ -5479,10 +5656,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         });
 
         let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        let output = stream::unfold((rx, guard), |(mut rx, guard)| async move {
             rx.recv().await.map(|chunk| (chunk, (rx, guard)))
         })
-        .boxed()
+        .boxed();
+        crate::dispatch::budget::activate_stream(activate, output)
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {

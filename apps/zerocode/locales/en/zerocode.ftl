@@ -940,3 +940,10 @@ zc-config-save-lock-timeout = Another process is saving { $config } and still ho
 zc-config-invalid-saved-login = Saved login configuration is invalid. Zerocode will not use a different login's credentials.
 zc-config-migration-lock-skipped = Could not lock { $path } to update saved keybindings ({ $error }). The loaded configuration was kept and the file was not changed. Zerocode will try the update again the next time it can lock the file.
 zc-config-lock-not-regular = { $path } is not a regular file, so it cannot be used as the config lock.
+
+zc-budget-risk-threshold = This request could reach the budget warning threshold.
+zc-budget-risk-request = The next request has no verified maximum charge.
+zc-budget-risk-balance = Earlier charges are uncertain. The remaining budget is provisional.
+zc-budget-risk-limit = Outstanding charges and the next request could exceed the spending limit.
+zc-budget-risk-depleted = The configured spending limit has been reached.
+zc-budget-risk-unavailable = The budget ledger could not be read.

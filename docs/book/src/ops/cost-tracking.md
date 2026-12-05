@@ -172,27 +172,83 @@ The fix is to wait for new requests; there's no retroactive repricing.
 
 ## Budget enforcement
 
-`CostConfig::enforcement.mode` decides what happens when a projected
-cost would push `daily_total` or `monthly_total` past the configured
-limit:
+Tracking defaults to enabled. The shared USD limits default to $10 per UTC
+day and $100 per UTC calendar month. The warning threshold defaults to 80%
+of either limit. A delegated runtime profile can also apply an agent or
+shared daily ceiling through `max_cost_per_day_cents`. The existing
+delegation chain determines which ancestor ceilings apply. The shared
+month still applies to these calls.
 
-- `warn`: the default; record the event with a warn-level log and
-  let the request through.
-- `block`: refuse the request with a `BudgetExceeded` error.
-- `route_down`: substitute `route_down_model` (a cheaper
-  alternative) for the original model. The substitution happens before
-  the request is dispatched.
+Corrected spend includes provider statements through their covered cutoffs,
+reported charges outside that coverage and the recorded part of later
+estimates. A missing charge leaves the balance provisional. In-flight
+maximum charges affect the next send decision and stay separate from
+recorded spend. A provider statement can raise or lower shared spend. Each
+period needs its own statement, and a shared correction does not establish
+how to divide that correction among agents.
 
-`allow_override = true` lets a request bypass `block` by passing an
-override token on the CLI (`zeroclaw --override`). Defaults to
-`false`. `warn_at_percent` controls when the gateway surfaces a
-warning banner ahead of the hard limit; defaults to 80%.
+Choose `[cost.enforcement].mode` for tracked generation requests.
 
-Budget comparisons use recorded `cost_usd`, so they cannot account for the
-`unpriced_tokens` subset. A daily or monthly total below its cap is not a safety
-assurance while the current month contains unpriced tokens. Configure the
-missing rate dimensions and generate a new request before relying on cap
-enforcement; existing ledger rows are never retroactively repriced.
+| Condition at dispatch | `warn` (default) or `route_down` | `block` | `pause_on_risk` |
+| --- | --- | --- | --- |
+| Corrected spend already exceeds a limit | Stop | Stop | Stop |
+| Spend equals a limit and the next charge could be positive | Warn and send | Stop | Stop |
+| Known spend plus outstanding and proposed maxima could exceed a limit | Warn and send | Stop | Stop |
+| Earlier charges are unresolved, estimated or ambiguous, or the next request has no verified maximum | Warn and send | Warn and send below the limit | Stop |
+| A bounded projection reaches the warning threshold and fits both limits | Warn and send | Warn and send | Warn and send when earlier charges are covered |
+| A bounded projection stays below the threshold and earlier charges are covered | Send | Send | Send |
+
+An unreadable ledger produces a warning under `warn` and `block` and pauses
+a tracked send under `pause_on_risk`. A readable period still enforces its
+limit when another period is unavailable. Known in-flight and proposed
+charges can also trigger a stop under `block`. All modes stop once a
+known balance exceeds its limit. The `route_down_model`,
+`reserve_percent` and `allow_override` settings currently have no dispatch
+implementation. The dashboard chat and ZeroCode show budget advisories
+without revealing aggregate amounts to chat-only users.
+
+### When a request has a verifiable maximum
+
+Use `block` to keep ordinary paid requests available below the limit when
+your provider charges by usage. Choose `pause_on_risk` if a missing maximum
+or uncertain earlier charge should pause the next request. Token estimates,
+token-rate tables and an output-token limit alone cannot establish the
+maximum price of a request.
+
+A compatible chat-completions gateway can offer an externally enforced,
+all-inclusive per-POST cap or fixed fee for an exact profile and wire model.
+For example, if your upstream contract caps the entire POST at $0.25,
+including input, output, cache, reasoning and any auxiliary fees, record
+that contract using its exact serving profile and model.
+
+```toml
+[cost.enforcement]
+mode = "pause_on_risk"
+
+[cost.enforcement.request_max_usd]
+"custom.primary/contract-model" = 0.25
+```
+
+ZeroClaw trusts this operator-supplied price guarantee. For a matched
+contract, the compatible adapter disables automatic HTTP redirects and
+transport retries. Each explicit generation POST gets its own admission
+and request row, including schema retries, streaming and fallbacks.
+Without a matched contract, the HTTP client retains its normal redirect
+and retry behavior. The request counter records one adapter attempt across
+those transparent hops. When the response comes from a different URL, the
+receipt keeps the final endpoint's reported token counts and marks the charge
+incomplete. The adapter cannot observe automatic retries or a redirect chain
+ending at the original URL. An opaque provider has no verified per-send
+maximum. If the provider returns only token counts, the recorded estimate
+can require a statement before strict mode admits another request.
+
+Admission coordinates overlapping calls sharing a tracker in one process.
+A crash before settlement, concurrent processes, charges arriving after a
+statement and spending outside ZeroClaw can all change the actual bill.
+The policy covers model generation routed through budget-aware chat
+accounting. Other workloads, including embeddings, transcription, TTS
+and direct calls without a cost context, have their own billing paths.
+Use provider-side account limits when you need a ceiling on the provider bill.
 
 ## Per-agent attribution
 

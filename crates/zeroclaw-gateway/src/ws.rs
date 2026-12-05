@@ -2264,6 +2264,7 @@ async fn process_chat_message(
                                         accumulated_text.push_str(delta);
                                         serde_json::json!({ "type": "chunk", "content": delta })
                                     }
+                                    TurnEvent::BudgetRisk { reason } => serde_json::json!({ "type": "budget_risk", "reason": reason }),
                                     TurnEvent::Thinking { delta } => {
                                         serde_json::json!({ "type": "thinking", "content": delta })
                                     }

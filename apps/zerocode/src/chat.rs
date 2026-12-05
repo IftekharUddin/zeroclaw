@@ -12184,6 +12184,7 @@ impl ChatState {
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::BudgetRisk { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id.as_str(),
         };
         if update_sid != self.session_id {
@@ -12424,6 +12425,22 @@ impl ChatState {
                 {
                     self.context_input_tokens = Some(after);
                     self.context_input_tokens_source = tokens_after_source;
+                }
+            }
+            SessionUpdate::BudgetRisk { reason, .. } => {
+                use zeroclaw_api::agent::BudgetRisk;
+                let key = match reason {
+                    BudgetRisk::WarningThreshold => "zc-budget-risk-threshold",
+                    BudgetRisk::UnknownRequestCost => "zc-budget-risk-request",
+                    BudgetRisk::UncertainBalance => "zc-budget-risk-balance",
+                    BudgetRisk::ProjectedLimit => "zc-budget-risk-limit",
+                    BudgetRisk::Depleted => "zc-budget-risk-depleted",
+                    BudgetRisk::Unavailable => "zc-budget-risk-unavailable",
+                };
+                if self.budget_warnings_shown.insert((key.to_owned(), 0)) {
+                    self.entries
+                        .push(ChatEntry::SystemMessage(Arc::from(crate::i18n::t(key))));
+                    self.mark_dirty_append();
                 }
             }
             SessionUpdate::BudgetWarning {
@@ -28119,6 +28136,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn budget_risk_wire_notice_is_visible_once_in_zerocode() {
+        let mut s = state();
+        let frame = serde_json::json!({"type": "budget_risk", "session_id": "sess-1", "reason": "uncertain_balance"});
+        for _ in 0..2 {
+            s.apply_update(crate::client::parse_session_update(&frame).unwrap());
+        }
+        let warning = "Earlier charges are uncertain. The remaining budget is provisional.";
+        assert_eq!(system_messages(&s), [warning]);
+        let area = Rect::new(0, 0, 120, 30);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal
+            .draw(|frame| render(frame, &mut s, area, PaneKind::Chat))
+            .unwrap();
+        let screen = overlay_text(&terminal, area);
+        assert_eq!(screen.matches(warning).count(), 1, "{screen}");
+        println!("{screen}");
     }
 
     #[test]

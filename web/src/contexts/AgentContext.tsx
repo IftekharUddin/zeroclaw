@@ -1014,6 +1014,27 @@ export function AgentProvider({
         break;
       }
 
+      case 'budget_risk': {
+        // Only a server-defined reason can reach the localized chat notice.
+        const content = (() => {
+          switch (msg.reason) {
+            case 'warning_threshold': return t('agent.budget_risk_warning_threshold');
+            case 'unknown_request_cost': return t('agent.budget_risk_unknown_request_cost');
+            case 'uncertain_balance': return t('agent.budget_risk_uncertain_balance');
+            case 'projected_limit': return t('agent.budget_risk_projected_limit');
+            case 'depleted': return t('agent.budget_risk_depleted');
+            case 'unavailable': return t('agent.budget_risk_unavailable');
+            default: return undefined;
+          }
+        })();
+        if (!content) break;
+        localMessageMutationVersionRef.current += 1;
+        setMessages((prev) => [...prev, {
+          id: generateUUID(), role: 'agent', content, timestamp: new Date(), ephemeral: true, notice: true,
+        }]);
+        break;
+      }
+
       case 'safeguard_fallback': {
         // Display-only safety-safeguard downgrade notice. Mirrors
         // `history_trimmed`: rendered as an ephemeral warning bubble that is

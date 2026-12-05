@@ -14735,6 +14735,10 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
             session_id: session_id.to_string(),
             entries: entries.clone(),
         },
+        TurnEvent::BudgetRisk { reason } => SessionUpdateEvent::BudgetRisk {
+            session_id: session_id.into(),
+            reason: *reason,
+        },
         TurnEvent::BudgetWarning {
             current_usd,
             limit_usd,

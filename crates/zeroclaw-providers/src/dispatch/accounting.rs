@@ -53,11 +53,24 @@ impl Drop for RouteFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DispatchNodeId(usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportState {
+    Local,
+    Dispatched,
+    Redirected,
+}
+
 #[derive(Debug)]
 struct Node {
     id: uuid::Uuid,
     occurred_at: chrono::DateTime<chrono::Utc>,
     billing_account: Option<String>,
+    // Opaque providers can send on their first poll. An adapter with a wire
+    // admission boundary remains local until it authorizes its actual POST.
+    transport: TransportState,
+    // Additional HTTP sends inside this adapter have their own physical
+    // nodes. Its eventual response or SSE usage belongs to the latest send.
+    latest_post: Option<DispatchNodeId>,
     parent: Option<DispatchNodeId>,
     provider_ref: String,
     model: String,
@@ -65,6 +78,12 @@ struct Node {
     suppressed: bool,
     finalized: bool,
     outcome: Option<AttemptUsageOutcome>,
+}
+
+impl Node {
+    fn is_physical(&self) -> bool {
+        self.transport != TransportState::Local && !self.composite && !self.suppressed
+    }
 }
 
 #[derive(Debug, Default)]
@@ -107,7 +126,9 @@ impl CallAccountingCollector {
             }
             state.closed = true;
             for node in &mut state.nodes {
-                if !node.finalized {
+                // The final response covers only its own endpoint. Keep its
+                // observations while leaving an intermediate charge unresolved.
+                if !node.finalized || node.transport == TransportState::Redirected {
                     node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
                         observed: node
                             .outcome
@@ -122,7 +143,7 @@ impl CallAccountingCollector {
             nodes
                 .iter()
                 .rev()
-                .find(|node| node.finalized && !node.composite && !node.suppressed)
+                .find(|node| node.finalized && node.is_physical())
                 .map(|node| (node.provider_ref.clone(), node.model.clone()))
         } else {
             None
@@ -130,7 +151,7 @@ impl CallAccountingCollector {
         let call_id = uuid::Uuid::new_v4();
         let attempts = nodes
             .into_iter()
-            .filter(|node| !node.composite && !node.suppressed)
+            .filter(Node::is_physical)
             .zip(1u32..)
             .map(|(node, attempt_ordinal)| AccountedAttempt {
                 id: node.id,
@@ -149,24 +170,51 @@ impl CallAccountingCollector {
     }
 }
 
+impl CollectorState {
+    fn last_send_mut(&mut self, owner: DispatchNodeId) -> Option<&mut Node> {
+        let target = self.nodes.get(owner.0)?.latest_post.unwrap_or(owner);
+        self.nodes.get_mut(target.0)
+    }
+}
+
 /// A first-poll lease.  It owns no lock while an inner provider is polled.
 pub(crate) struct AttemptLease {
     collector: Arc<Mutex<CollectorState>>,
     node: DispatchNodeId,
 }
 
-pub(crate) enum AttemptState {
-    Unstarted { provider_ref: String, model: String },
+pub(super) enum AttemptState {
+    Unstarted {
+        provider_ref: String,
+        model: String,
+        opaque_provider: bool,
+        opaque_send: Option<super::budget::OpaqueStreamAdmission>,
+    },
     Active(AttemptLease),
     Disabled,
 }
 
 impl AttemptState {
-    pub(crate) fn unstarted(provider_ref: String, model: String) -> Self {
+    pub(crate) fn unstarted(provider_ref: String, model: String, opaque_provider: bool) -> Self {
         Self::Unstarted {
             provider_ref,
             model,
+            opaque_provider,
+            opaque_send: None,
         }
+    }
+
+    pub(crate) fn for_stream(
+        provider: &dyn crate::traits::ModelProvider,
+        model: &str,
+    ) -> anyhow::Result<Self> {
+        let opaque_send = super::budget::OpaqueStreamAdmission::prepare(provider, model)?;
+        Ok(Self::Unstarted {
+            provider_ref: super::provider_reference(provider),
+            model: model.to_owned(),
+            opaque_provider: !provider.forwards_budget_admission(),
+            opaque_send,
+        })
     }
 
     pub(crate) fn start(&mut self) {
@@ -176,14 +224,18 @@ impl AttemptState {
         let Self::Unstarted {
             provider_ref,
             model,
+            opaque_provider,
+            opaque_send,
         } = std::mem::replace(self, Self::Disabled)
         else {
             unreachable!("the unstarted guard above must hold");
         };
-        *self = match AttemptLease::begin(provider_ref, model) {
-            Some(lease) => Self::Active(lease),
-            None => Self::Disabled,
-        };
+        if let Some(lease) = AttemptLease::begin(provider_ref, model, opaque_provider) {
+            if let Some(prepared) = opaque_send {
+                prepared.attach(&lease);
+            }
+            *self = Self::Active(lease);
+        }
     }
 
     pub(crate) fn lease(&self) -> Option<&AttemptLease> {
@@ -195,7 +247,11 @@ impl AttemptState {
 }
 
 impl AttemptLease {
-    pub(crate) fn begin(provider_ref: String, model: String) -> Option<Self> {
+    pub(crate) fn begin(
+        provider_ref: String,
+        model: String,
+        opaque_provider: bool,
+    ) -> Option<Self> {
         ACTIVE_COLLECTOR
             .try_with(|collector| {
                 let mut state = collector.lock();
@@ -235,6 +291,12 @@ impl AttemptLease {
                     id: uuid::Uuid::new_v4(),
                     occurred_at: chrono::Utc::now(),
                     billing_account,
+                    transport: if opaque_provider {
+                        TransportState::Dispatched
+                    } else {
+                        TransportState::Local
+                    },
+                    latest_post: None,
                     parent,
                     provider_ref,
                     model,
@@ -255,6 +317,14 @@ impl AttemptLease {
             .flatten()
     }
 
+    pub(super) fn adopt_opaque_send(&self, id: uuid::Uuid) {
+        let mut state = self.collector.lock();
+        if let Some(node) = state.nodes.get_mut(self.node.0) {
+            node.id = id;
+            node.transport = TransportState::Dispatched;
+        }
+    }
+
     pub(crate) fn poll_scope<R>(&self, poll: impl FnOnce() -> R) -> R {
         let key = collector_key(&self.collector);
         let _ = POLL_STACK.try_with(|stack| stack.borrow_mut().push((key, self.node)));
@@ -267,7 +337,7 @@ impl AttemptLease {
         if state.closed {
             return;
         }
-        if let Some(node) = state.nodes.get_mut(self.node.0) {
+        if let Some(node) = state.last_send_mut(self.node) {
             node.outcome = Some(classify_usage(response.usage.clone()));
             node.finalized = true;
         }
@@ -278,7 +348,7 @@ impl AttemptLease {
         if state.closed {
             return;
         }
-        if let Some(node) = state.nodes.get_mut(self.node.0) {
+        if let Some(node) = state.last_send_mut(self.node) {
             node.outcome = Some(AttemptUsageOutcome::Missing);
             node.finalized = true;
         }
@@ -291,7 +361,7 @@ impl AttemptLease {
     pub(crate) fn observe_stream_usage(&self, usage: TokenUsage) {
         let mut state = self.collector.lock();
         if !state.closed
-            && let Some(node) = state.nodes.get_mut(self.node.0)
+            && let Some(node) = state.last_send_mut(self.node)
             && !node.finalized
         {
             let mut snapshot = node
@@ -309,7 +379,7 @@ impl AttemptLease {
         if state.closed {
             return;
         }
-        let Some(node) = state.nodes.get_mut(self.node.0) else {
+        let Some(node) = state.last_send_mut(self.node) else {
             return;
         };
         if node.outcome.is_none() {
@@ -330,7 +400,7 @@ impl AttemptLease {
         if state.closed {
             return;
         }
-        let Some(node) = state.nodes.get_mut(self.node.0) else {
+        let Some(node) = state.last_send_mut(self.node) else {
             return;
         };
         if !node.finalized {
@@ -466,6 +536,121 @@ pub(crate) fn suppress_current_attempt() {
     });
 }
 
+/// Capture the exact first-poll leaf for admission at a transport send. A
+/// spawned stream worker carries this owned handle, never a task-local borrow.
+pub(super) fn current_budget_leaf() -> Option<BudgetLeaf> {
+    ACTIVE_COLLECTOR
+        .try_with(|collector| {
+            let key = collector_key(collector);
+            let index = POLL_STACK
+                .try_with(|stack| {
+                    stack
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find_map(|(owner, node)| (*owner == key).then_some(*node))
+                })
+                .ok()
+                .flatten()?;
+            let state = collector.lock();
+            let node = state.nodes.get(index.0)?;
+            if node.composite || node.suppressed {
+                return None;
+            }
+            Some(BudgetLeaf {
+                collector: Arc::clone(collector),
+                index,
+                id: node.id,
+                provider_ref: node.provider_ref.clone(),
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+#[derive(Clone)]
+pub(super) struct BudgetLeaf {
+    collector: Arc<Mutex<CollectorState>>,
+    index: DispatchNodeId,
+    pub(super) id: uuid::Uuid,
+    pub(super) provider_ref: String,
+}
+
+impl BudgetLeaf {
+    /// Serialize grant and leaf creation with report close. Network I/O runs
+    /// after both the collector and the budget lock have been released.
+    pub(super) fn admit_post(
+        &self,
+        model: Option<&str>,
+        admit: impl FnOnce(uuid::Uuid) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.collector.lock();
+        let next = DispatchNodeId(state.nodes.len());
+        let Some(owner) = state.nodes.get_mut(self.index.0) else {
+            anyhow::bail!("provider accounting closed before generation dispatch")
+        };
+        let first_post = owner.transport == TransportState::Local;
+        let id = if first_post {
+            owner.id
+        } else {
+            uuid::Uuid::new_v4()
+        };
+        if let Err(error) = admit(id) {
+            if first_post {
+                owner.suppressed = true;
+            }
+            return Err(error);
+        }
+        if first_post {
+            owner.occurred_at = chrono::Utc::now();
+            owner.transport = TransportState::Dispatched;
+            if let Some(model) = model {
+                owner.model = model.to_owned();
+            }
+            return Ok(());
+        }
+        let post = Node {
+            id,
+            occurred_at: chrono::Utc::now(),
+            billing_account: owner.billing_account.clone(),
+            model: model.unwrap_or(&owner.model).to_owned(),
+            provider_ref: owner.provider_ref.clone(),
+            parent: owner.parent,
+            composite: false,
+            suppressed: false,
+            finalized: false,
+            outcome: None,
+            transport: TransportState::Dispatched,
+            latest_post: None,
+        };
+        owner.latest_post = Some(next);
+        state.nodes.push(post);
+        Ok(())
+    }
+
+    pub(super) fn observe_redirect(&self) {
+        let mut state = self.collector.lock();
+        if let Some(node) = state.last_send_mut(self.index) {
+            node.transport = TransportState::Redirected;
+        }
+    }
+
+    pub(super) fn observe_rejected(&self, usage: TokenUsage) {
+        let mut state = self.collector.lock();
+        if let Some(node) = state.last_send_mut(self.index) {
+            node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(usage),
+            });
+        }
+    }
+
+    pub(super) fn refused(&self) {
+        if let Some(node) = self.collector.lock().nodes.get_mut(self.index.0) {
+            node.suppressed = true;
+        }
+    }
+}
+
 /// Attach a runtime-observed final stream usage snapshot to the latest open
 /// physical leaf. This does not manufacture a node; it only preserves the
 /// lower bound already observed by the stream consumer.
@@ -479,7 +664,7 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
             .nodes
             .iter_mut()
             .rev()
-            .find(|node| !node.composite && !node.finalized)
+            .find(|node| node.is_physical() && !node.finalized)
         {
             let mut snapshot = node
                 .outcome
@@ -505,7 +690,7 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
             return;
         }
         state.logical_success = false;
-        if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite) {
+        if let Some(node) = state.nodes.iter_mut().rev().find(|node| node.is_physical()) {
             node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(usage),
             });
@@ -522,7 +707,7 @@ pub(crate) fn current_billable_usage() -> Option<TokenUsage> {
             let state = collector.lock();
             let mut total: Option<TokenUsage> = None;
             for node in &state.nodes {
-                if node.composite || node.suppressed {
+                if !node.is_physical() {
                     continue;
                 }
                 let usage = match node.outcome.as_ref() {
@@ -690,7 +875,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -717,7 +902,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -749,7 +934,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -779,9 +964,12 @@ mod tests {
         let collector = CallAccountingCollector::default();
         collector
             .scope(async {
-                let lease =
-                    AttemptLease::begin("configured.provider".to_string(), "model".to_string())
-                        .expect("scoped first poll creates a lease");
+                let lease = AttemptLease::begin(
+                    "configured.provider".to_string(),
+                    "model".to_string(),
+                    true,
+                )
+                .expect("scoped first poll creates a lease");
                 let invalid = TokenUsage {
                     reported_cost_usd: None,
                     input_tokens: None,
@@ -813,9 +1001,12 @@ mod tests {
         let collector = CallAccountingCollector::default();
         collector
             .scope(async {
-                let lease =
-                    AttemptLease::begin("configured.provider".to_string(), "model".to_string())
-                        .expect("scoped first poll creates a lease");
+                let lease = AttemptLease::begin(
+                    "configured.provider".to_string(),
+                    "model".to_string(),
+                    true,
+                )
+                .expect("scoped first poll creates a lease");
                 lease.poll_scope(|| ());
                 let key = collector_key(&lease.collector);
                 assert!(
@@ -837,7 +1028,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -859,7 +1050,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -899,7 +1090,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -928,7 +1119,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;
@@ -952,7 +1143,7 @@ mod tests {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
-                AttemptLease::begin("configured.provider".to_string(), "model".to_string())
+                AttemptLease::begin("configured.provider".to_string(), "model".to_string(), true)
                     .expect("scoped first poll creates a lease")
             })
             .await;

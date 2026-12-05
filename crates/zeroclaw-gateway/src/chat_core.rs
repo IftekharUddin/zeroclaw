@@ -960,6 +960,9 @@ impl TurnRelay {
                     .observe(input_tokens, max_context_tokens, model_context_window);
                 return Relayed::Continue;
             }
+            SessionUpdateEvent::BudgetRisk { reason, .. } => {
+                json!({"type":"budget_risk", "reason":reason})
+            }
             SessionUpdateEvent::BudgetWarning { .. } => return Relayed::Continue,
             SessionUpdateEvent::AgentMessageChunk { text, .. } => {
                 json!({ "type": "chunk", "content": text })
@@ -1042,6 +1045,7 @@ fn event_session(event: &SessionUpdateEvent) -> &str {
         | SessionUpdateEvent::ContextUsage { session_id, .. }
         | SessionUpdateEvent::Plan { session_id, .. }
         | SessionUpdateEvent::TurnComplete { session_id, .. }
+        | SessionUpdateEvent::BudgetRisk { session_id, .. }
         | SessionUpdateEvent::BudgetWarning { session_id, .. }
         | SessionUpdateEvent::HistoryTrimmed { session_id, .. } => session_id,
     }

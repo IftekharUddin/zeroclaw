@@ -251,4 +251,14 @@ test('real gateway terminal frames reach the actual web meter unchanged', async 
   } finally { await mounted.unmount(); }
 });
 
+test('an amount-free budget risk reaches the visible WebChat notice', async () => {
+  const mounted = await mountMeter();
+  try {
+    await mounted.receive({ type: 'budget_risk', reason: 'unknown_request_cost' });
+    assert.ok(document.body.textContent?.includes('The next request has no verified maximum charge.'));
+    await mounted.receive({ type: 'budget_risk', reason: 'unrecognized wire data' });
+    assert.ok(!document.body.textContent?.includes('unrecognized wire data'));
+  } finally { await mounted.unmount(); }
+});
+
 test.after(async () => { await dom.happyDOM.close(); });

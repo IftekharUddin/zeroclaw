@@ -28,6 +28,7 @@ pub async fn scope_accounting_turn<F: Future>(turn_id: &str, future: F) -> F::Ou
 pub fn accounting_turn_id() -> Option<String> {
     ORIGIN_TURN.try_with(Clone::clone).ok()
 }
+pub mod budget;
 
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,10 +551,19 @@ where
     let provider_ref = provider_reference(provider);
     let model = model.to_string();
     let mut future = Box::pin(future);
-    let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
+    let mut needs_admission = !provider.forwards_budget_admission();
+    let dispatch_model = model.clone();
+    let mut attempt = accounting::AttemptState::unstarted(provider_ref, model, needs_admission);
     futures_util::future::poll_fn(move |cx| {
         attempt.start();
-        let mut poll = || Pin::as_mut(&mut future).poll(cx);
+        let mut poll = || {
+            if std::mem::take(&mut needs_admission)
+                && let Err(error) = budget::check_opaque(provider, &dispatch_model)
+            {
+                return Poll::Ready(Err(error));
+            }
+            Pin::as_mut(&mut future).poll(cx)
+        };
         let result = match attempt.lease() {
             Some(lease) => lease.poll_scope(poll),
             None => poll(),
@@ -583,10 +593,19 @@ where
     let provider_ref = provider_reference(provider);
     let model = model.to_string();
     let mut future = Box::pin(future);
-    let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
+    let mut needs_admission = !provider.forwards_budget_admission();
+    let dispatch_model = model.clone();
+    let mut attempt = accounting::AttemptState::unstarted(provider_ref, model, needs_admission);
     futures_util::future::poll_fn(move |cx| {
         attempt.start();
-        let mut poll = || Pin::as_mut(&mut future).poll(cx);
+        let mut poll = || {
+            if std::mem::take(&mut needs_admission)
+                && let Err(error) = budget::check_opaque(provider, &dispatch_model)
+            {
+                return Poll::Ready(Err(error));
+            }
+            Pin::as_mut(&mut future).poll(cx)
+        };
         let result = match attempt.lease() {
             Some(lease) => lease.poll_scope(poll),
             None => poll(),
@@ -737,6 +756,10 @@ impl ProviderDispatch {
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        let mut attempt = match accounting::AttemptState::for_stream(&*self.inner, model) {
+            Ok(attempt) => attempt,
+            Err(error) => return budget::refused_stream(error),
+        };
         let attribution = zeroclaw_log::attribution_span!(&*self.inner);
         // Enter attribution synchronously so model_scope uses it as parent.
         // Enter model_scope while constructing the inner stream as well as while
@@ -748,8 +771,6 @@ impl ProviderDispatch {
             "zeroclaw_scope",
             model = %model,
         );
-        let provider_ref = provider_reference(&*self.inner);
-        let model_name = model.to_string();
         let inner_stream = {
             let _model_enter = model_scope.enter();
             self.inner.stream_chat_with_tool_round_policy(
@@ -762,7 +783,6 @@ impl ProviderDispatch {
         };
         drop(_attribution_enter);
         let mut inner_stream = inner_stream;
-        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
             attempt.start();
             let _enter = model_scope.enter();
@@ -796,12 +816,13 @@ impl ProviderDispatch {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        let provider_ref = provider_reference(&*self.inner);
-        let model_name = model.to_string();
+        let mut attempt = match accounting::AttemptState::for_stream(&*self.inner, model) {
+            Ok(attempt) => attempt,
+            Err(error) => return budget::refused_stream(error),
+        };
         let mut inner_stream =
             self.inner
                 .stream_chat_with_system(system_prompt, message, model, temperature, options);
-        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
             attempt.start();
             let mut poll = || inner_stream.as_mut().poll_next(cx);
@@ -828,12 +849,13 @@ impl ProviderDispatch {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        let provider_ref = provider_reference(&*self.inner);
-        let model_name = model.to_string();
+        let mut attempt = match accounting::AttemptState::for_stream(&*self.inner, model) {
+            Ok(attempt) => attempt,
+            Err(error) => return budget::refused_stream(error),
+        };
         let mut inner_stream =
             self.inner
                 .stream_chat_with_history(messages, model, temperature, options);
-        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
             attempt.start();
             let mut poll = || inner_stream.as_mut().poll_next(cx);
@@ -1124,6 +1146,10 @@ impl<'a> ProviderDispatchRef<'a> {
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        let mut attempt = match accounting::AttemptState::for_stream(self.inner, model) {
+            Ok(attempt) => attempt,
+            Err(error) => return budget::refused_stream(error),
+        };
         let attribution = zeroclaw_log::attribution_span!(self.inner);
         let _attribution_enter = attribution.enter();
         let model_scope = zeroclaw_log::info_span!(
@@ -1131,8 +1157,6 @@ impl<'a> ProviderDispatchRef<'a> {
             "zeroclaw_scope",
             model = %model,
         );
-        let provider_ref = provider_reference(self.inner);
-        let model_name = model.to_string();
         let inner_stream = {
             let _model_enter = model_scope.enter();
             self.inner.stream_chat_with_tool_round_policy(
@@ -1145,7 +1169,6 @@ impl<'a> ProviderDispatchRef<'a> {
         };
         drop(_attribution_enter);
         let mut inner_stream = inner_stream;
-        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
             attempt.start();
             let _enter = model_scope.enter();
@@ -1177,12 +1200,13 @@ impl<'a> ProviderDispatchRef<'a> {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        let provider_ref = provider_reference(self.inner);
-        let model_name = model.to_string();
+        let mut attempt = match accounting::AttemptState::for_stream(self.inner, model) {
+            Ok(attempt) => attempt,
+            Err(error) => return budget::refused_stream(error),
+        };
         let mut inner_stream =
             self.inner
                 .stream_chat_with_system(system_prompt, message, model, temperature, options);
-        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
             attempt.start();
             let mut poll = || inner_stream.as_mut().poll_next(cx);
@@ -1209,12 +1233,13 @@ impl<'a> ProviderDispatchRef<'a> {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        let provider_ref = provider_reference(self.inner);
-        let model_name = model.to_string();
+        let mut attempt = match accounting::AttemptState::for_stream(self.inner, model) {
+            Ok(attempt) => attempt,
+            Err(error) => return budget::refused_stream(error),
+        };
         let mut inner_stream =
             self.inner
                 .stream_chat_with_history(messages, model, temperature, options);
-        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
             attempt.start();
             let mut poll = || inner_stream.as_mut().poll_next(cx);

@@ -1718,11 +1718,13 @@ async fn run_tool_call_loop_impl<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> Result<String> {
-    zeroclaw_providers::dispatch::scope_accounting_turn(
+    use zeroclaw_providers::dispatch::budget::{BUDGET_NOTICE_SINK, BudgetNoticeSink};
+    let notice = p.event_tx.clone().map(BudgetNoticeSink::new);
+    let turn = zeroclaw_providers::dispatch::scope_accounting_turn(
         p.turn_id,
         run_tool_call_loop_scoped(p, initial_ingress, seed_reported_usage, repetition_guard),
-    )
-    .await
+    );
+    BUDGET_NOTICE_SINK.scope(notice, turn).await
 }
 
 async fn run_tool_call_loop_scoped<'a>(

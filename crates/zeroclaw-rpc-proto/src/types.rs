@@ -1796,6 +1796,11 @@ pub enum SessionUpdateEvent {
     /// Recorded spend reached `cost.warn_at_percent` of a shared daily or
     /// monthly limit. Non-blocking and at most once per turn; the turn
     /// continues. `period` is `"day"` or `"month"`.
+    BudgetRisk {
+        session_id: String,
+        reason: zeroclaw_api::agent::BudgetRisk,
+    },
+    /// Shared day or month warning for recorded spend.
     BudgetWarning {
         session_id: String,
         current_usd: f64,

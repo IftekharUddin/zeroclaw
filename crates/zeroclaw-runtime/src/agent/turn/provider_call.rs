@@ -231,6 +231,7 @@ pub(crate) fn enforce_tool_loop_budget() -> Result<()> {
                 })),
             "tool-call loop budget exceeded"
         );
+        zeroclaw_providers::dispatch::budget::notify_depleted();
         let message = if let Some(agent_alias) = agent_alias {
             format!(
                 "Budget exceeded for agent `{agent_alias}`: ${current_usd:.4} of \

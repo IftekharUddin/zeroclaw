@@ -84,6 +84,39 @@ impl TokenCountSource {
     }
 }
 
+/// Reason for a generation admission notice. Order is the severity used when
+/// both the daily and monthly budgets apply to the same send.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetRisk {
+    UnknownRequestCost,
+    UncertainBalance,
+    WarningThreshold,
+    ProjectedLimit,
+    Depleted,
+    Unavailable,
+}
+
+impl BudgetRisk {
+    /// Diagnostic carried by the typed provider failure. Interactive clients
+    /// translate the reason when displaying an advisory.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::WarningThreshold => "The projected request reaches the budget warning threshold.",
+            Self::UnknownRequestCost => "The next request has no verified maximum charge.",
+            Self::UncertainBalance => {
+                "Earlier spending is unresolved. Reconcile the balance before retrying."
+            }
+            Self::ProjectedLimit => "Outstanding and proposed charges could exceed the budget.",
+            Self::Depleted => "The spending limit has been reached.",
+            Self::Unavailable => "The budget ledger could not be read.",
+        }
+    }
+}
+
 /// The cost-limit period a [`TurnEvent::BudgetWarning`] refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +129,10 @@ pub enum BudgetWarningPeriod {
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
+    /// Non-blocking notice before a provider send. Shared financial amounts stay private.
+    BudgetRisk {
+        reason: BudgetRisk,
+    },
     /// A text chunk from the LLM response (may arrive many times).
     Chunk {
         delta: String,

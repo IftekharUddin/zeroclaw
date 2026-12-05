@@ -1979,6 +1979,9 @@ mod tests {
             ..Config::default()
         };
         std::fs::create_dir_all(&config.data_dir).unwrap();
+        // These auth fixtures normally run without a cost tracker. The budget
+        // relay regression opts into the same tracker wiring as the daemon.
+        config.cost.enabled = false;
         config.gateway.require_pairing = true;
         config.gateway.paired_tokens = vec!["zc_paired".into()];
         config.gateway.dashboard_sign_in.oidc = vec!["corp".into()];
@@ -2214,6 +2217,10 @@ mod tests {
         std::fs::write(key_dir.join(".secret_key"), "42".repeat(32)).unwrap();
         {
             let ctx = Arc::get_mut(&mut ctx).expect("a fresh context has one owner");
+            ctx.cost_tracker = zeroclaw_config::cost::CostTracker::get_or_init_global(
+                config.cost.clone(),
+                &config.data_dir,
+            );
             ctx.tui_registry = Arc::new(zeroclaw_runtime::rpc::tui_identity::TuiRegistry::new(
                 &key_dir,
             ));
@@ -2867,6 +2874,38 @@ mod tests {
         assert_eq!(next["type"], "done", "{next}");
         assert!(next.get("context_input_tokens").is_none(), "{next}");
         assert!(next.get("context_input_tokens_source").is_none(), "{next}");
+    }
+
+    #[tokio::test]
+    async fn budget_risk_reaches_operator_and_scoped_webchat_without_account_figures() {
+        let mut fixture = Fixture::with_config(|config| {
+            config.cost.enabled = true;
+        })
+        .await;
+        fixture.state.cost_tracker = zeroclaw_config::cost::CostTracker::get_or_init_global(
+            fixture.config.cost.clone(),
+            &fixture.config.data_dir,
+        );
+        let addr = serve(fixture.router()).await;
+        for (name, session) in [("alice", "budget-scoped"), ("root", "budget-operator")] {
+            let (cookie, _) = fixture.sign_in(name).await;
+            let mut socket = open_chat(addr, &cookie, "support", session).await.unwrap();
+            await_frame(&mut socket, "session_start").await;
+            socket
+                .send(ClientMessage::Text(
+                    json!({"type":"message","content":"synthetic budget notice"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let notice = await_frame(&mut socket, "budget_risk").await;
+            assert_eq!(
+                notice,
+                json!({"type":"budget_risk", "reason":"unknown_request_cost"})
+            );
+            await_frame(&mut socket, "done").await;
+        }
     }
 
     #[tokio::test]

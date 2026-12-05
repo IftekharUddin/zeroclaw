@@ -7918,7 +7918,9 @@ pub struct CostConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "cost.enforcement"]
 pub struct CostEnforcementConfig {
-    /// Enforcement mode: "warn", "block", or "route_down".
+    /// "warn" allows uncertain requests. "block" also stops at a depleted or projected-over limit.
+    /// "pause_on_risk" additionally requires a bounded request and a complete balance.
+    /// "route_down" retains the existing over-limit stop until routing supports substitution.
     #[serde(default = "default_cost_enforcement_mode")]
     pub mode: String,
     /// Model hint to route to when budget is exceeded (used with "route_down" mode).
@@ -7927,6 +7929,62 @@ pub struct CostEnforcementConfig {
     /// Reserve this percentage of budget for critical operations.
     #[serde(default = "default_reserve_percent")]
     pub reserve_percent: u8,
+    /// Verified, all-inclusive USD maximum charged by an endpoint for one generation request.
+    /// Keys are exact served `provider_type.alias/model` pairs. Set only for an externally
+    /// enforced cap or a contracted fixed fee covering all billable dimensions. An estimate,
+    /// desired spending limit, or average request price cannot supply this value.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[resource_key]
+    pub request_max_usd: HashMap<String, f64>,
+}
+
+impl CostEnforcementConfig {
+    fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.mode.as_str(),
+            "warn" | "block" | "route_down" | "pause_on_risk"
+        ) {
+            validation_bail!(
+                InvalidFormat,
+                "cost.enforcement.mode".to_string(),
+                "cost.enforcement.mode must be warn, block, route_down or pause_on_risk"
+            );
+        }
+        for (key, maximum) in &self.request_max_usd {
+            let pair = key
+                .split_once('/')
+                .and_then(|(profile, model)| Some((profile.split_once('.')?, model)));
+            if !pair.is_some_and(|((family, alias), model)| {
+                !family.is_empty()
+                    && crate::helpers::validate_alias_key(alias).is_ok()
+                    && !model.trim().is_empty()
+            }) {
+                validation_bail!(
+                    InvalidFormat,
+                    "cost.enforcement.request_max_usd".to_string(),
+                    "request maxima require exact provider_type.alias/model keys"
+                );
+            }
+            if !maximum.is_finite() || *maximum < 0.0 {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("cost.enforcement.request_max_usd.{key}"),
+                    "a request maximum must be a finite, non-negative USD amount"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn request_maximum(&self, provider_ref: &str, model: &str) -> Option<f64> {
+        if self.request_max_usd.is_empty() || !provider_ref.contains('.') || model.is_empty() {
+            return None;
+        }
+        self.request_max_usd
+            .get(&format!("{provider_ref}/{model}"))
+            .copied()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    }
 }
 
 fn default_cost_enforcement_mode() -> String {
@@ -7943,6 +8001,7 @@ impl Default for CostEnforcementConfig {
             mode: default_cost_enforcement_mode(),
             route_down_model: None,
             reserve_percent: default_reserve_percent(),
+            request_max_usd: HashMap::new(),
         }
     }
 }
@@ -25392,6 +25451,7 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
+        self.cost.enforcement.validate()?;
 
         for (profile_alias, profile) in &self.runtime_profiles {
             if profile.max_execution_tree_iterations == Some(0) {

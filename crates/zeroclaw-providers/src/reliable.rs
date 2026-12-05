@@ -2504,6 +2504,10 @@ impl ReliableModelProvider {
 
 #[async_trait]
 impl ModelProvider for ReliableModelProvider {
+    fn forwards_budget_admission(&self) -> bool {
+        true
+    }
+
     fn has_stable_request_identity(&self, model: &str) -> bool {
         if self.model_providers.len() != 1
             || self
@@ -2688,6 +2692,12 @@ impl ModelProvider for ReliableModelProvider {
                             }
                             record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
+                        }
+                        Err(e)
+                            if turn_stop(&e)
+                                .is_some_and(|stop| stop.code == TurnStopCode::BudgetExhausted) =>
+                        {
+                            return Err(e);
                         }
                         Err(e) => {
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
@@ -2995,6 +3005,12 @@ impl ModelProvider for ReliableModelProvider {
                             }
                             record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
+                        }
+                        Err(e)
+                            if turn_stop(&e)
+                                .is_some_and(|stop| stop.code == TurnStopCode::BudgetExhausted) =>
+                        {
+                            return Err(e);
                         }
                         Err(e) => {
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
@@ -3457,6 +3473,12 @@ impl ModelProvider for ReliableModelProvider {
                             record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
                         }
+                        Err(e)
+                            if turn_stop(&e)
+                                .is_some_and(|stop| stop.code == TurnStopCode::BudgetExhausted) =>
+                        {
+                            return Err(e);
+                        }
                         Err(e) => {
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
@@ -3843,6 +3865,12 @@ impl ModelProvider for ReliableModelProvider {
                             }
                             record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
+                        }
+                        Err(e)
+                            if turn_stop(&e)
+                                .is_some_and(|stop| stop.code == TurnStopCode::BudgetExhausted) =>
+                        {
+                            return Err(e);
                         }
                         Err(e) => {
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);

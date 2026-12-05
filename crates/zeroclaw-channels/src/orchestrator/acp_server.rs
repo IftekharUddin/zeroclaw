@@ -4381,6 +4381,11 @@ fn notification_for_turn_event_titled(
                 }
             }),
         },
+        TurnEvent::BudgetRisk { reason } => JsonRpcNotification {
+            jsonrpc: "2.0",
+            method: "_zeroclaw/budget_risk",
+            params: serde_json::json!({"sessionId":session_id, "reason":reason}),
+        },
         TurnEvent::BudgetWarning {
             current_usd,
             limit_usd,

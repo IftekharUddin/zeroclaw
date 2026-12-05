@@ -346,6 +346,10 @@ impl CostOptimizedStrategy {
 
 #[async_trait]
 impl ModelProvider for RouterModelProvider {
+    fn forwards_budget_admission(&self) -> bool {
+        true
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
         let (provider_idx, resolved_model) = self.resolve(model);
         self.model_providers

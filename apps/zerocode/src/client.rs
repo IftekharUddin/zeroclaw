@@ -331,6 +331,10 @@ pub enum SessionUpdate {
     },
     /// Recorded spend reached `cost.warn_at_percent` of the daily or monthly
     /// limit. The turn continues; this is a heads-up only.
+    BudgetRisk {
+        session_id: String,
+        reason: zeroclaw_api::agent::BudgetRisk,
+    },
     BudgetWarning {
         session_id: String,
         current_usd: f64,
@@ -361,6 +365,7 @@ impl SessionUpdate {
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::BudgetRisk { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id,
         }
     }
@@ -443,6 +448,10 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             unsatisfiable_floor: params.get("unsatisfiable_floor").and_then(|v| v.as_bool()),
+        }),
+        "budget_risk" => Some(SessionUpdate::BudgetRisk {
+            session_id: sid,
+            reason: serde_json::from_value(params.get("reason")?.clone()).ok()?,
         }),
         "budget_warning" => Some(SessionUpdate::BudgetWarning {
             session_id: sid,

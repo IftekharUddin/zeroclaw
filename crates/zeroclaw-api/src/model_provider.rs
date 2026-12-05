@@ -869,6 +869,13 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         self.stream_chat(request, model, sampling.resolve_for(None), options)
     }
 
+    /// This adapter checks the budget immediately before its own generation sends,
+    /// or forwards every generation to a checked child dispatcher.
+    #[doc(hidden)]
+    fn forwards_budget_admission(&self) -> bool {
+        false
+    }
+
     /// Whether repeated requests for `model` are dispatched to one stable
     /// provider/model identity.
     ///
@@ -1360,6 +1367,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         self.as_ref()
             .stream_chat_with_sampling(request, model, sampling, options)
+    }
+
+    fn forwards_budget_admission(&self) -> bool {
+        self.as_ref().forwards_budget_admission()
     }
 
     fn has_stable_request_identity(&self, model: &str) -> bool {

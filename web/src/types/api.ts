@@ -248,6 +248,7 @@ export interface WsMessage {
     | "cron_result"
     | "approval_request"
     | "history_trimmed"
+    | "budget_risk"
     | "safeguard_fallback"
     | "aborted";
   content?: string;

@@ -2,6 +2,8 @@ mod balance;
 pub use balance::{
     Adjustment, BudgetBalance, BudgetPeriod, ReconcileRequest, ReconciliationReceipt, ReportedUsd,
 };
+mod admission;
+pub use admission::{BudgetAdmission, BudgetRisk};
 
 use super::types::{
     AgentCostStats, AttemptEvidence, BudgetCheck, CostRecord, CostSummary, ModelStats, TokenUsage,
@@ -221,14 +223,18 @@ impl CostTracker {
             )
         })?;
 
-        Ok(Self {
+        Ok(Self::with_storage(config, storage))
+    }
+
+    fn with_storage(config: CostConfig, storage: CostStorage) -> Self {
+        Self {
             config: Arc::new(RwLock::new(config)),
             storage: Arc::new(Mutex::new(storage)),
             session_id: uuid::Uuid::new_v4().to_string(),
             session_totals: Arc::new(Mutex::new(HashMap::new())),
             budget_scope: BudgetScope::Shared,
             enforcement_mode: EnforcementMode::Live,
-        })
+        }
     }
 
     fn config_snapshot(&self) -> CostConfig {
@@ -650,6 +656,7 @@ impl CostTracker {
         attempt: (uuid::Uuid, AttemptEvidence),
         billing_account: Option<&str>,
     ) -> Result<()> {
+        let id = attempt.0;
         self.record_usage_with_owned_task_attribution_inner_with_sync(
             usage,
             agent_alias,
@@ -660,6 +667,7 @@ impl CostTracker {
             true,
             File::sync_all,
         )
+        .inspect_err(|_| self.abandon_unsettled_send(id))
     }
 
     pub fn record_scoped_usage_with_owned_task_attribution(
@@ -704,6 +712,9 @@ impl CostTracker {
     ) -> Result<()> {
         let (enabled, track_per_agent) = self.mode();
         if honor_enabled && !enabled {
+            if let Some((id, _)) = &attempt {
+                self.abandon_unsettled_send(*id);
+            }
             return Ok(());
         }
 
@@ -759,8 +770,8 @@ impl CostTracker {
             entry.request_count += 1;
         }
 
-        drop(storage);
-
+        // Keep the ledger lock through descendant settlement so an admission
+        // cannot miss a released reservation on an ancestor ceiling.
         // Delegation-chain accounting: usage recorded through an
         // agent-scoped tracker with an inherited chain lands on the ledger
         // under this tracker's own alias, so the ancestors' per-alias daily
@@ -1011,17 +1022,17 @@ impl CostTracker {
         config: CostConfig,
         workspace_dir: &Path,
     ) -> Option<Arc<Self>> {
-        let storage_path = match resolve_storage_path(workspace_dir) {
-            Ok(path) => path,
-            Err(e) => {
+        let resolved = resolve_storage_path(workspace_dir);
+        let storage_path = match &resolved {
+            Ok(path) => path.clone(),
+            Err(error) => {
                 ::zeroclaw_log::record!(
                     WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(serde_json::json!({"error": error.to_string()})),
                     "Failed to resolve global cost tracker storage path"
                 );
-                return None;
+                ledger_path(workspace_dir)
             }
         };
 
@@ -1040,23 +1051,24 @@ impl CostTracker {
             return Some(ct);
         }
 
-        match Self::new(config, workspace_dir) {
-            Ok(ct) => {
-                let ct = Arc::new(ct);
-                guard.insert(storage_path, ct.clone());
-                Some(ct)
-            }
-            Err(e) => {
+        let storage = match resolved.and_then(|path| CostStorage::new(&path)) {
+            Ok(storage) => storage,
+            Err(error) => {
                 ::zeroclaw_log::record!(
                     WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(serde_json::json!({"error": error.to_string()})),
                     "Failed to initialize global cost tracker"
                 );
-                None
+                // Keep the live policy reachable even if startup storage
+                // failed. Admission reports the unavailable ledger and the
+                // selected mode decides whether the next send can proceed.
+                CostStorage::empty(&storage_path, Some(workspace_dir.to_owned()))
             }
-        }
+        };
+        let tracker = Arc::new(Self::with_storage(config, storage));
+        guard.insert(storage_path, tracker.clone());
+        Some(tracker)
     }
 }
 
@@ -1247,6 +1259,10 @@ impl CostSummaryAccumulator {
 }
 
 struct CostStorage {
+    /// Set when an enabled tracker could not initialize its ledger at startup.
+    unopened_workspace: std::cell::RefCell<Option<PathBuf>>,
+    /// Local sends still awaiting a matching durable charge row.
+    pending_sends: admission::PendingSends,
     /// JSONL ledger path.
     path: PathBuf,
     /// Reconstructible day/month views over the immutable request ledger.
@@ -1322,8 +1338,14 @@ impl CostStorage {
                 )
             })?;
         }
+        Ok(Self::empty(path, None))
+    }
+
+    fn empty(path: &Path, unopened_workspace: Option<PathBuf>) -> Self {
         let now = Utc::now();
-        Ok(Self {
+        Self {
+            unopened_workspace: std::cell::RefCell::new(unopened_workspace),
+            pending_sends: admission::PendingSends::default(),
             path: path.to_path_buf(),
             balances: Default::default(),
             daily_cost_usd: 0.0,
@@ -1333,7 +1355,19 @@ impl CostStorage {
             cached_year: now.year(),
             cached_month: now.month(),
             aggregates_current: false,
-        })
+        }
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        let mut pending = self.unopened_workspace.borrow_mut();
+        if let Some(workspace) = pending.as_ref() {
+            let path = resolve_storage_path(workspace)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            *pending = None;
+        }
+        Ok(())
     }
 
     fn recover_concatenated_records<F>(
@@ -1366,6 +1400,7 @@ impl CostStorage {
     }
 
     fn open_ledger(&self) -> Result<Option<File>> {
+        self.ensure_open()?;
         match File::open(&self.path) {
             Ok(file) => Ok(Some(file)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1499,6 +1534,7 @@ impl CostStorage {
             )
         })?;
 
+        self.pending_sends.recorded(&record.id);
         let timestamp = record.usage.timestamp.naive_utc();
         if timestamp.date() == self.cached_day {
             self.daily_cost_usd += record.usage.cost_usd;

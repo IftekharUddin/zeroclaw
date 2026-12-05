@@ -173,6 +173,7 @@ impl CostTracker {
         let config = self.config_snapshot();
         let limit = req.period.limit(&config);
         let storage = self.lock_storage();
+        storage.ensure_open()?;
         let mut revision = checkpoints::append(&storage, req, start, now)?;
         let as_of = now.min(end - chrono::Duration::nanoseconds(1));
         let state = checkpoints::read(&storage.path, req.period, start, as_of)?;
@@ -192,6 +193,7 @@ impl CostStorage {
         as_of: DateTime<Utc>,
         limit: f64,
     ) -> Result<BudgetBalance> {
+        self.ensure_open()?;
         let (start, end) = period.bounds(as_of.date_naive())?;
         let state = checkpoints::read(&self.path, period, start, as_of)?;
         summarize(self, state, period, start, end, as_of, limit)
