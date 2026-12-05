@@ -24,6 +24,8 @@ pub struct ProviderUsageEntry {
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
     pub cost_usd: f64,
+    /// Includes a provider-confirmed or estimated zero.
+    pub has_known_cost: bool,
 }
 
 /// Fold state for [`TurnEvent::Usage`] across one agent turn.
@@ -106,6 +108,7 @@ impl UsageFold {
         }
         if let Some(cu) = *cost_usd {
             entry.cost_usd += cu;
+            entry.has_known_cost = true;
         }
     }
 
@@ -158,7 +161,10 @@ impl UsageFold {
     /// billable was recorded.
     pub fn total_cost_usd(entries: &[ProviderUsageEntry]) -> Option<f64> {
         let sum: f64 = entries.iter().map(|e| e.cost_usd).sum();
-        (sum > 0.0).then_some(sum)
+        entries
+            .iter()
+            .any(|entry| entry.has_known_cost)
+            .then_some(sum)
     }
 }
 
@@ -444,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn unpriced_usage_has_no_total_cost() {
+    fn usage_fold_distinguishes_unknown_cost_from_a_reported_zero() {
         assert_eq!(UsageFold::total_cost_usd(&[]), None);
         let mut fold = UsageFold::default();
         fold.apply(usage_event(
@@ -459,6 +465,9 @@ mod tests {
         let entries = fold.sorted_entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(UsageFold::total_cost_usd(&entries), None);
+
+        fold.apply(usage_event("local", "m", None, None, None, Some(0.0), true));
+        assert_eq!(UsageFold::total_cost_usd(&fold.sorted_entries()), Some(0.0));
     }
 
     #[test]

@@ -9,7 +9,6 @@ use super::protocol_detect::{
 };
 use super::redact::scrub_credentials;
 use super::tool_specs::IterationToolSpecs;
-use crate::agent::cost::record_tool_loop_cost_usage;
 use crate::agent::loop_::capture_llm_messages;
 use crate::observability::ObserverEvent;
 use std::time::Instant;
@@ -350,6 +349,7 @@ pub(crate) async fn record_accepted_chat_response(
     llm_started_at: Instant,
     iteration: usize,
     accepted_route: Option<&AcceptedRoute>,
+    cost_usd: Option<f64>,
 ) {
     // The accepted_route tuple is the canonical identity when Reliable wrapping
     // produced an AcceptedRoute. When no AcceptedRoute exists (direct/vision
@@ -391,9 +391,6 @@ pub(crate) async fn record_accepted_chat_response(
         turn_id: Some(ctx.turn_id.to_string()),
         messages: capture_llm_messages(history, Some(response_text), native_tool_calls),
     });
-    let cost_usd = usage
-        .and_then(|usage| record_tool_loop_cost_usage(effective_provider, effective_model, usage))
-        .map(|(_total_tokens, cost_usd)| cost_usd);
     // Exactly-one per accepted response, even when the provider returned no
     // usage data, so terminal identity and context-window accounting always
     // describe the accepted serving provider/model. The caller settles
@@ -1020,6 +1017,7 @@ mod cost_usd_regression_tests {
             text: Some("hello".to_string()),
             tool_calls: vec![],
             usage: Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(input_tokens),
                 output_tokens: Some(output_tokens),
                 cached_input_tokens: Some(0),
@@ -1066,6 +1064,10 @@ mod cost_usd_regression_tests {
                     now,
                     0,
                     None,
+                    interpreted
+                        .usage
+                        .as_ref()
+                        .and_then(|u| crate::agent::cost::compute_cost_usd(provider, model, u)),
                 )
                 .await;
             })
@@ -1165,6 +1167,7 @@ mod cost_usd_regression_tests {
             use_native_tools: false,
         };
         let usage = TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(10),
             output_tokens: Some(5),
             cached_input_tokens: None,
@@ -1268,6 +1271,7 @@ mod cost_usd_regression_tests {
             std::time::Instant::now(),
             0,
             None,
+            None,
         )
         .await;
 
@@ -1318,6 +1322,7 @@ mod cost_usd_regression_tests {
             "fixture must exercise the impossible-total case"
         );
         let usage = TokenUsage {
+            reported_cost_usd: None,
             input_tokens: None,
             output_tokens: Some(7),
             cached_input_tokens: Some(80_000),
@@ -1335,6 +1340,7 @@ mod cost_usd_regression_tests {
             &history,
             std::time::Instant::now(),
             0,
+            None,
             None,
         )
         .await;
@@ -1375,6 +1381,7 @@ mod cost_usd_regression_tests {
         )];
         let raw_estimate = crate::agent::history::estimate_history_tokens(&history) as u64;
         let usage = TokenUsage {
+            reported_cost_usd: None,
             input_tokens: None,
             output_tokens: Some(7),
             cached_input_tokens: Some(3),
@@ -1393,6 +1400,7 @@ mod cost_usd_regression_tests {
             &history,
             std::time::Instant::now(),
             0,
+            None,
             None,
         )
         .await;
@@ -1420,6 +1428,7 @@ mod cost_usd_regression_tests {
 
         let history = vec![ChatMessage::user("hi")];
         let usage = TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(1234),
             output_tokens: Some(56),
             cached_input_tokens: Some(10),
@@ -1437,6 +1446,7 @@ mod cost_usd_regression_tests {
             &history,
             std::time::Instant::now(),
             0,
+            None,
             None,
         )
         .await;

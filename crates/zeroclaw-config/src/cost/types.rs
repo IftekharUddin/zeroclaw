@@ -189,8 +189,69 @@ pub enum UsagePeriod {
     Month,
 }
 
+/// How the numeric ledger contribution was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    ProviderReported,
+    Estimated,
+    PartialEstimate,
+    Unknown,
+    Legacy,
+}
+
+/// Completeness of the provider's usage observation, independent of the charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStatus {
+    Complete,
+    Partial,
+    Missing,
+    Invalid,
+    OutcomeUnknown,
+    Legacy,
+}
+
+/// Presence distinguishes a measured zero from a missing legacy-compatible
+/// numeric contribution, without persisting a second copy of a token count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenPresence {
+    pub input: bool,
+    pub output: bool,
+    pub cached_input: bool,
+    pub cache_creation_input: bool,
+}
+
+impl From<&zeroclaw_api::model_provider::TokenUsage> for TokenPresence {
+    fn from(usage: &zeroclaw_api::model_provider::TokenUsage) -> Self {
+        Self {
+            input: usage.input_tokens.is_some(),
+            output: usage.output_tokens.is_some(),
+            cached_input: usage.cached_input_tokens.is_some(),
+            cache_creation_input: usage.cache_creation_input_tokens.is_some(),
+        }
+    }
+}
+
+/// Facts associated with exactly one started provider leaf. The enclosing
+/// record supplies its UUID, UTC occurrence time, model and conversation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptEvidence {
+    pub turn_id: Option<String>,
+    pub call_id: String,
+    /// First-poll order among physical leaves of this call, starting at one.
+    pub attempt_ordinal: u32,
+    pub provider_ref: String,
+    pub accepted: bool,
+    pub usage_status: UsageStatus,
+    pub cost_source: CostSource,
+    pub observed: TokenPresence,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AttemptEvidence>,
     /// Unique identifier
     pub id: String,
     /// Token usage details
@@ -220,10 +281,52 @@ pub struct CostRecord {
 }
 
 impl CostRecord {
+    pub fn cost_source(&self) -> CostSource {
+        self.attempt
+            .as_ref()
+            .map_or(CostSource::Legacy, |attempt| attempt.cost_source)
+    }
+
+    pub fn usage_status(&self) -> UsageStatus {
+        self.attempt
+            .as_ref()
+            .map_or(UsageStatus::Legacy, |attempt| attempt.usage_status)
+    }
+
+    /// Known USD contribution, including partial estimates. Historical zero
+    /// rows predate explicit charge evidence and cannot establish a free call.
+    pub fn known_cost_usd(&self) -> Option<f64> {
+        match self.cost_source() {
+            CostSource::Unknown => None,
+            CostSource::Legacy if self.usage.cost_usd == 0.0 => None,
+            _ => Some(self.usage.cost_usd),
+        }
+    }
+
+    pub fn observed_tokens(&self) -> zeroclaw_api::model_provider::TokenUsage {
+        let u = &self.usage;
+        let presence = self.attempt.as_ref().map(|a| &a.observed);
+        zeroclaw_api::model_provider::TokenUsage {
+            reported_cost_usd: (self.cost_source() == CostSource::ProviderReported)
+                .then_some(u.cost_usd),
+            input_tokens: presence.is_none_or(|p| p.input).then_some(u.input_tokens),
+            output_tokens: presence.is_none_or(|p| p.output).then_some(u.output_tokens),
+            cached_input_tokens: presence
+                .map_or(u.cached_input_tokens != 0, |p| p.cached_input)
+                .then_some(u.cached_input_tokens),
+            cache_creation_input_tokens: presence
+                .map_or(u.cache_creation_input_tokens != 0, |p| {
+                    p.cache_creation_input
+                })
+                .then_some(u.cache_creation_input_tokens),
+        }
+    }
+
     /// Create a new cost record without agent attribution.
     pub fn new(session_id: impl Into<String>, usage: TokenUsage) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            attempt: None,
             usage,
             session_id: session_id.into(),
             conversation_id: None,
@@ -240,6 +343,7 @@ impl CostRecord {
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            attempt: None,
             usage,
             session_id: session_id.into(),
             conversation_id: None,
@@ -257,6 +361,7 @@ impl CostRecord {
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            attempt: None,
             usage,
             session_id: session_id.into(),
             conversation_id: None,
@@ -584,6 +689,14 @@ mod tests {
         assert_eq!(parsed.usage.unpriced_tokens, 0);
         // Rows persisted before conversation attribution existed read as None.
         assert!(parsed.conversation_id.is_none());
+        assert!(parsed.attempt.is_none());
+        assert_eq!(parsed.usage_status(), UsageStatus::Legacy);
+        assert_eq!(parsed.cost_source(), CostSource::Legacy);
+        assert_eq!(parsed.known_cost_usd(), Some(0.001));
+        assert_eq!(parsed.observed_tokens().cached_input_tokens, None);
+        let mut legacy_zero = parsed;
+        legacy_zero.usage.cost_usd = 0.0;
+        assert_eq!(legacy_zero.known_cost_usd(), None);
     }
 
     #[test]

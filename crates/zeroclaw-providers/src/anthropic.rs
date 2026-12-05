@@ -2299,6 +2299,7 @@ impl AnthropicModelProvider {
                 || usage.cache_read_input_tokens.is_some()
                 || usage.cache_creation_input_tokens.is_some();
             TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: if any_reported { Some(total) } else { None },
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cache_read_input_tokens,
@@ -2961,6 +2962,7 @@ impl AnthropicModelProvider {
                                     .saturating_add(cache_create),
                             );
                             Some(TokenUsage {
+                                reported_cost_usd: None,
                                 input_tokens: normalized_input,
                                 output_tokens,
                                 cached_input_tokens,
@@ -3045,6 +3047,7 @@ impl AnthropicModelProvider {
                         );
                         let _ = tx
                             .send(Ok(StreamEvent::Usage(TokenUsage {
+                                reported_cost_usd: None,
                                 input_tokens: normalized_input,
                                 output_tokens,
                                 cached_input_tokens,
@@ -10873,6 +10876,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
             report.attempts()[0].outcome(),
             crate::dispatch::AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(562),
                     output_tokens: Some(0),
                     cached_input_tokens: Some(100),

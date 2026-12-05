@@ -1,10 +1,11 @@
 # Cost tracking
 
-ZeroClaw records every token-bearing model call to an append-only ledger,
-including calls whose pricing is only partially available. It attributes spend
-to the originating agent, enforces daily / monthly budgets over the priced
-portion, and surfaces both spend and missing-pricing exposure to operators. The
-pricing rules live in config so operators can edit them without a rebuild.
+With cost tracking enabled, ZeroClaw records each dispatched chat model attempt,
+including rejected requests, retries, fallbacks, channel reply-intent checks,
+and post-turn memory consolidation.
+A valid charge reported by OpenRouter takes precedence over token-rate estimates.
+The ledger retains requests with missing pricing or usage so operators can see
+where the recorded spend is incomplete.
 
 This page describes the schema, the lookup pipeline, and the operator
 surfaces. The code lives in `crates/zeroclaw-config/src/cost/` and
@@ -57,24 +58,16 @@ on the frontend.
 
 The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
 
-1. **Orchestrator startup builds the pricing map.** When the channels
-   supervisor instantiates a runtime context for an agent it walks
-   `config.cost.rates.providers.models.iter_entries()` and merges the
-   rates into a `HashMap<provider_type, HashMap<key, f64>>` where `key`
-   is `"<model_id>.input"`, `"<model_id>.output"`, or
-   `"<model_id>.cached_input"`. The legacy per-alias
-   `[providers.models.<type>.<alias>].pricing` table is merged in too;
-   `[cost.rates.*]` wins on conflict because it's the forward-looking
-   surface.
-   (See `crates/zeroclaw-channels/src/orchestrator/mod.rs`,
-   the closure under `cost_tracking: CostTracker::get_or_init_global(...).map(|tracker| ...)`.)
+1. **Resolve rates by profile.** Each chat turn uses the configured profile's
+   `[providers.models.<type>.<alias>].pricing` table, with
+   `[cost.rates.providers.models.<type>.<model>]` taking precedence on
+   configured dimensions. The physical serving profile and model select the
+   rates for each retry or fallback independently.
 
-2. **Recording inside the agent loop.** Every successful LLM response
-   reaches `record_tool_loop_cost_usage(provider_name, model, usage)`
-   in `crates/zeroclaw-runtime/src/agent/cost.rs`. The function pulls
-   the pricing map slot for `provider_name`, calls `resolve_rates(map,
-   model)`, multiplies by token counts, and stores a `CostRecord` via
-   the global `CostTracker`.
+2. **Settle each attempt.** A finite, nonnegative OpenRouter `usage.cost` is
+   the recorded USD amount, including an explicit zero. Without a reported
+   charge, ZeroClaw estimates the known contribution from the reported token
+   counts using the rates for that attempt.
 
 3. **Per-dimension resolution and validation.** `resolve_rates_opt` tries the model id first, then the path-suffix
    form for `provider/model` strings (so `anthropic/claude-opus-4-7`
@@ -97,9 +90,8 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    `crates/zeroclaw-config/src/cost/tracker.rs`). Reload applies the
    latest `CostConfig` to the existing tracker, and if cost tracking
    was disabled at boot, a later reload with `cost.enabled = true`
-   constructs the tracker on demand. The orchestrator's pricing map is
-   also rebuilt on every daemon reload from the live config, so rate
-   edits take effect on the next request after reload.
+   constructs the tracker on demand. Each new chat turn resolves its pricing
+   from its configuration generation, so rate edits apply after reload.
 
 ## Live pricing from gateways
 
@@ -142,16 +134,16 @@ Behavior:
   (config reload) clears the snapshot on the next refresh cycle, so live
   prices stop filling without a restart. The snapshot lives only in
   `zeroclaw_providers::pricing` (see `crates/zeroclaw-providers/src/pricing.rs`);
-  it is read by `record_tool_loop_cost_usage` and spawned once from the
-  channels supervisor and the gateway startup.
+  request pricing reads it during settlement. The channels supervisor and
+  gateway start the background refresh.
 
 Like `[cost.rates]`, a live price only affects requests made after the snapshot
 is populated; there's no retroactive repricing of past records.
 
 ## Persistence
 
-`CostTracker::record_usage_with_agent` appends one `CostRecord` per
-token-bearing response to `<workspace>/state/costs.jsonl`, one JSON object
+`CostTracker::record_attempt_usage` appends one `CostRecord` per chat
+model attempt to `<workspace>/state/costs.jsonl`, one JSON object
 per line. The ledger is read on startup so the dashboard's current-month
 per-agent rollup survives restarts.
 
@@ -169,12 +161,11 @@ Ledger rows written before these fields existed deserialize with
 row therefore does **not** prove that historical pricing was available; the
 missing provenance cannot be reconstructed safely after the fact.
 
-`cost_usd` is computed at record time from the rate sheet in effect
-**at that moment**. Records are immutable: if the operator adds
-rates after some requests have already been recorded, those existing
-records keep `cost_usd = 0`. Only requests made after the rate is
-configured (and the daemon reloaded so the orchestrator's pricing
-map rebuilds) carry a non-zero cost.
+Each new chat request row records its charge source as `provider_reported`,
+`estimated`, `partial_estimate`, or `unknown`. A numeric zero with an
+`unknown` source leaves the charge unresolved. Estimated costs use the
+rate sheet in effect when the request settles. Updating rates affects
+future requests and preserves the original request rows.
 
 This is the most common surprise after first enabling the rate sheet.
 The fix is to wait for new requests; there's no retroactive repricing.

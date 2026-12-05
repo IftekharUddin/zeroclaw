@@ -727,6 +727,7 @@ mod tests {
 
     fn token_usage(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(input),
             cached_input_tokens: None,
             output_tokens: Some(output),
@@ -1061,6 +1062,7 @@ mod tests {
         };
         let outcome = outcome_from_task_result(
             Ok(StreamedTurnSuccess {
+                turn_id: "test-turn".into(),
                 response: "accepted response".into(),
                 new_messages: messages.clone(),
                 provider_name: "requested-provider".into(),
@@ -1208,6 +1210,7 @@ mod tests {
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -1364,6 +1367,7 @@ mod tests {
                     text: Some("hello world".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(500),
                         cached_input_tokens: None,
                         output_tokens: Some(100),

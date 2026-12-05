@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
-use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
+use zeroclaw_providers::dispatch::{AccountedChatScope, with_exact_dispatch_route};
 use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
 use super::{ContextLimitsResolver, LoopKnobs, ModelSwitchCallback};
@@ -51,25 +51,17 @@ pub struct SettledAttemptSummary {
     pub estimated_input_tokens: Option<u64>,
 }
 
-/// Append summaries for the billable subset of `attempts` as rejected
-/// (`accepted: false`) leaves. Costs are computed without touching the
-/// accumulators — the caller already settled them.
-fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[AccountedAttempt]) {
-    for billable in crate::agent::cost::billable_provider_attempts(attempts) {
-        out.push(SettledAttemptSummary {
-            provider_ref: billable.attempt.provider_ref().to_string(),
-            model: billable.attempt.model().to_string(),
-            input_tokens: billable.usage.input_tokens,
-            cached_input_tokens: billable.usage.cached_input_tokens,
-            output_tokens: billable.usage.output_tokens,
-            cost_usd: crate::agent::cost::compute_cost_usd(
-                billable.attempt.provider_ref(),
-                billable.attempt.model(),
-                billable.usage,
-            ),
-            accepted: false,
-            estimated_input_tokens: None,
-        });
+/// A timeout or cancelled caller can drop the provider future after it sent a
+/// request. Settle the surviving observations while the caller's cost scope
+/// is still in effect, even when it can no longer receive a summary.
+struct UnfinishedQuery<'a>(Option<&'a AccountedChatScope>);
+
+impl Drop for UnfinishedQuery<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.0.take() {
+            let (attempts, _, _) = scope.take().into_attempts_and_parts();
+            crate::agent::cost::settle_provider_attempts(attempts, None);
+        }
     }
 }
 
@@ -105,7 +97,8 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
-        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let scope = AccountedChatScope::new();
+        let mut unfinished = UnfinishedQuery(Some(&scope));
         let result = scope
             // The route identity records the model that actually serves this
             // request, while the dispatch call keeps the provider-facing
@@ -117,79 +110,29 @@ impl ResolvedModelAccess<'_> {
                 dispatcher.chat(request, self.dispatch_model, self.temperature),
             ))
             .await;
+        unfinished.0 = None;
         if result.is_ok() {
             scope.mark_logical_success();
         }
-        let accounting = scope.take();
-
-        let attempts = accounting.attempts();
-
-        let accepted_route = accounting.accepted_route().cloned();
-        let (served_provider, served_model) = accepted_route
-            .as_ref()
-            .map(|route| (route.provider_ref().to_string(), route.model().to_string()))
-            .unwrap_or_else(|| (self.provider_name.to_string(), self.model.to_string()));
-        match result {
-            Ok(response) => {
-                // A terminal response without final text or tools was billed
-                // but cannot be accepted. Keep it out of context-window fill
-                // and successful response telemetry before returning its typed
-                // cause to every one-shot caller.
-                if response.is_semantically_empty_terminal() {
-                    crate::agent::cost::settle_provider_attempts(attempts, None);
-                    extend_rejected_summaries(settled_out, attempts);
-                    return Err(anyhow::Error::new(SemanticEmptyTerminalCompletion));
-                }
-                zeroclaw_providers::dispatch::commit_accepted_provider_route(accepted_route);
-                crate::agent::cost::settle_provider_attempts(
-                    &attempts[..attempts.len().saturating_sub(1)],
-                    None,
-                );
-                extend_rejected_summaries(
-                    settled_out,
-                    &attempts[..attempts.len().saturating_sub(1)],
-                );
-                // Only a semantically valid result controls accepted context
-                // usage and successful response telemetry.
-                let accepted_cost_usd = response.usage.as_ref().and_then(|usage| {
-                    crate::agent::cost::record_tool_loop_cost_usage(
-                        &served_provider,
-                        &served_model,
-                        usage,
-                    )
-                    .map(|(_, cost_usd)| cost_usd)
-                });
-                // The accepted leaf is always projected (even usage-less, so
-                // terminal identity stays coherent); the caller emits it with
-                // `accepted: true`.
-                settled_out.push(SettledAttemptSummary {
-                    provider_ref: served_provider,
-                    model: served_model,
-                    input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
-                    cached_input_tokens: response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.cached_input_tokens),
-                    output_tokens: response
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.output_tokens),
-                    cost_usd: accepted_cost_usd,
-                    accepted: true,
-                    // The caller (max_iter) fills this from the summary
-                    // request's message history when the provider omitted
-                    // `input_tokens`, so the context meter keeps its numerator
-                    // after the final-summary event.
-                    estimated_input_tokens: None,
-                });
+        let (attempts, _, accepted_route) = scope.take().into_attempts_and_parts();
+        let result = result.and_then(|response| {
+            if response.is_semantically_empty_terminal() {
+                Err(anyhow::Error::new(SemanticEmptyTerminalCompletion))
+            } else {
                 Ok(response)
             }
-            Err(error) => {
-                crate::agent::cost::settle_provider_attempts(attempts, None);
-                extend_rejected_summaries(settled_out, attempts);
-                Err(error)
-            }
-        }
+        });
+        let accepted_index = if result.is_ok() {
+            zeroclaw_providers::dispatch::commit_accepted_provider_route(accepted_route);
+            attempts.len().checked_sub(1)
+        } else {
+            None
+        };
+        settled_out.extend(crate::agent::cost::settle_provider_attempts(
+            attempts,
+            accepted_index,
+        ));
+        result
     }
 }
 
@@ -373,6 +316,7 @@ mod run_model_query_tests {
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(100),
                     output_tokens: Some(20),
                     cached_input_tokens: None,
@@ -421,6 +365,7 @@ mod run_model_query_tests {
                 text: (!rejected).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(80),
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
@@ -516,6 +461,291 @@ mod run_model_query_tests {
             .await
             .expect("query ok");
         assert_eq!(resp.text.as_deref(), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn openrouter_query_persists_provider_charges_and_unknowns_once() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        use zeroclaw_config::cost::{CostRecord, CostSource, CostTracker};
+        use zeroclaw_providers::openrouter::OpenRouterModelProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), dir.path()).unwrap());
+        let server = MockServer::start().await;
+        let provider = OpenRouterModelProvider::builder("primary")
+            .credential(Some("fixture"))
+            .test_base_url(&server.uri())
+            .build();
+        let model = "fixture-model";
+        let provider_ref = "openrouter.primary";
+        let rates = HashMap::from([
+            (format!("{model}.input"), 3.0),
+            (format!("{model}.output"), 15.0),
+        ]);
+        let ctx = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(HashMap::from([(provider_ref.to_owned(), rates)])),
+        );
+        let messages = [ChatMessage::user("fixture")];
+        // At the configured rates the token-only request costs $0.006.
+        let cases = [
+            (
+                true,
+                json!({"prompt_tokens":1000,"completion_tokens":200,"cost":0.125}),
+                Some(1000),
+                Some(200),
+                CostSource::ProviderReported,
+                Some(0.125),
+            ),
+            (
+                true,
+                json!({"prompt_tokens":1000,"completion_tokens":200,"cost":0}),
+                Some(1000),
+                Some(200),
+                CostSource::ProviderReported,
+                Some(0.0),
+            ),
+            (
+                true,
+                json!({"cost":0.04}),
+                None,
+                None,
+                CostSource::ProviderReported,
+                Some(0.04),
+            ),
+            (
+                true,
+                json!({"prompt_tokens":1000,"completion_tokens":200}),
+                Some(1000),
+                Some(200),
+                CostSource::Estimated,
+                Some(0.006),
+            ),
+            (
+                true,
+                serde_json::Value::Null,
+                None,
+                None,
+                CostSource::Unknown,
+                None,
+            ),
+            (
+                false,
+                json!({"cost":0.07}),
+                None,
+                None,
+                CostSource::ProviderReported,
+                Some(0.07),
+            ),
+            (
+                false,
+                json!({"cost":0.0}),
+                None,
+                None,
+                CostSource::ProviderReported,
+                Some(0.0),
+            ),
+            (
+                false,
+                serde_json::Value::Null,
+                None,
+                None,
+                CostSource::Unknown,
+                None,
+            ),
+        ];
+        let request_count = cases.len();
+        for (accepted, usage, ..) in &cases {
+            let choices = if *accepted {
+                json!([{"message":{"role":"assistant","content":"ok"}}])
+            } else {
+                json!([])
+            };
+            let endpoint = Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": choices, "usage": usage
+                })))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(Some(ctx.clone()), async {
+                    ResolvedModelAccess {
+                        model_provider: &provider,
+                        provider_name: provider_ref,
+                        model,
+                        dispatch_model: model,
+                        temperature: None,
+                    }
+                    .run_model_query(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        &mut Vec::new(),
+                    )
+                    .await
+                })
+                .await;
+            if *accepted {
+                assert_eq!(result.unwrap().text.as_deref(), Some("ok"));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("No response from OpenRouter")
+                );
+            }
+            drop(endpoint);
+        }
+        let ledger = std::fs::read_to_string(dir.path().join("state/costs.jsonl")).unwrap();
+        let rows: Vec<CostRecord> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), cases.len());
+        for (row, (accepted, _, input, output, source, amount)) in rows.iter().zip(cases) {
+            assert_eq!(row.observed_tokens().input_tokens, input);
+            assert_eq!(row.observed_tokens().output_tokens, output);
+            assert_eq!(row.cost_source(), source);
+            assert_eq!(row.known_cost_usd(), amount);
+            let attempt = row.attempt.as_ref().unwrap();
+            assert_eq!(attempt.accepted, accepted);
+            assert_eq!(attempt.attempt_ordinal, 1);
+            assert_eq!(attempt.provider_ref, provider_ref);
+        }
+        let reopened = CostTracker::new(Default::default(), dir.path()).unwrap();
+        let summary = reopened.get_summary().unwrap();
+        assert_eq!(tracker.get_summary().unwrap().request_count, request_count);
+        assert_eq!(summary.by_model[model].request_count, request_count);
+        assert!((summary.daily_cost_usd - 0.241).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn openrouter_retry_keeps_charges_from_both_http_requests() {
+        use serde_json::json;
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path},
+        };
+        use zeroclaw_config::cost::{CostRecord, CostSource, CostTracker};
+        use zeroclaw_providers::openrouter::OpenRouterModelProvider;
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(move |_: &Request| {
+                let body = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({"choices":[],"usage":{"cost":0.07}})
+                } else {
+                    json!({"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"cost":0.31}})
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            }).expect(2).mount(&server).await;
+        let provider = OpenRouterModelProvider::builder("fixture")
+            .credential(Some("fixture"))
+            .test_base_url(&server.uri())
+            .build();
+        let route = "openrouter.fixture";
+        let reliable =
+            ReliableModelProvider::new("fixture", vec![(route.into(), Box::new(provider))], 1, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), dir.path()).unwrap());
+        let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Default::default());
+        let messages = [ChatMessage::user("fixture")];
+        let response = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                ResolvedModelAccess {
+                    model_provider: &reliable,
+                    provider_name: route,
+                    model: "fixture",
+                    dispatch_model: "fixture",
+                    temperature: None,
+                }
+                .run_model_query(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    &mut Vec::new(),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("ok"));
+        let ledger = std::fs::read_to_string(dir.path().join("state/costs.jsonl")).unwrap();
+        let rows: Vec<CostRecord> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let first = rows[0].attempt.as_ref().unwrap();
+        let second = rows[1].attempt.as_ref().unwrap();
+        assert_eq!(first.call_id, second.call_id);
+        assert_eq!((first.attempt_ordinal, second.attempt_ordinal), (1, 2));
+        assert!(!first.accepted && second.accepted);
+        for (row, amount) in rows.iter().zip([0.07, 0.31]) {
+            assert_eq!(row.cost_source(), CostSource::ProviderReported);
+            assert_eq!(row.known_cost_usd(), Some(amount));
+        }
+        assert!((tracker.get_summary().unwrap().daily_cost_usd - 0.38).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn dropping_one_shot_after_http_send_records_one_unresolved_request() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+        use zeroclaw_config::cost::{CostRecord, CostSource, CostTracker, UsageStatus};
+        use zeroclaw_providers::openrouter::OpenRouterModelProvider;
+
+        let server = MockServer::start().await;
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&sent);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &Request| {
+                signal.notify_one();
+                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenRouterModelProvider::builder("fixture")
+            .credential(Some("fixture"))
+            .test_base_url(&server.uri())
+            .build();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), dir.path()).unwrap());
+        let ctx = ToolLoopCostTrackingContext::new(tracker, Default::default());
+        let messages = [ChatMessage::user("fixture")];
+        let access = ResolvedModelAccess {
+            model_provider: &provider,
+            provider_name: "openrouter.fixture",
+            model: "fixture",
+            dispatch_model: "fixture",
+            temperature: None,
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+            let request=ChatRequest {messages:&messages,tools:None,thinking:None};
+            let mut settled=Vec::new();
+            tokio::select! {
+                result=access.run_model_query(request, &mut settled) => panic!("unexpected response before cancellation: {result:?}"),
+                ()=sent.notified() => {}
+            }
+        }).await;
+        let raw = std::fs::read_to_string(dir.path().join("state/costs.jsonl")).unwrap();
+        let row: CostRecord = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(row.usage_status(), UsageStatus::OutcomeUnknown);
+        assert_eq!(row.cost_source(), CostSource::Unknown);
+        assert_eq!(row.known_cost_usd(), None);
+        assert!(!row.attempt.as_ref().unwrap().accepted);
     }
 
     // Scoped: an accumulation-only cost context is present, so the seam records
@@ -697,6 +927,7 @@ mod run_model_query_tests {
                 text: Some(String::new()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(5_000),
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
@@ -756,13 +987,31 @@ mod run_model_query_tests {
 
     #[tokio::test]
     async fn run_model_query_rejects_direct_semantic_empty_text_before_accepted_accounting() {
+        use std::collections::HashMap;
+        use zeroclaw_config::cost::{CostRecord, CostSource, CostTracker};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), workspace.path()).unwrap());
+        let pricing = Arc::new(HashMap::from([(
+            "custom".to_string(),
+            HashMap::from([
+                ("test-model.input".to_string(), 2.0),
+                ("test-model.output".to_string(), 8.0),
+            ]),
+        )]));
         let messages = [ChatMessage::user("hi")];
-        for text in ["", " \n\t", "<think>internal reasoning</think>"] {
+        let cases = [
+            ("", Some(0.125)),
+            (" \n\t", Some(0.0)),
+            ("<think>internal reasoning</think>", None),
+        ];
+        for (text, charge) in cases {
             let provider = DirectResponseProvider {
                 response: ChatResponse {
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
+                        reported_cost_usd: charge,
                         input_tokens: Some(80),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -771,7 +1020,7 @@ mod run_model_query_tests {
                     reasoning_content: None,
                 },
             };
-            let ctx = ToolLoopCostTrackingContext::usage_only();
+            let ctx = ToolLoopCostTrackingContext::new(tracker.clone(), pricing.clone());
             let turn_usage = Arc::clone(&ctx.turn_usage);
             let error = TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(Some(ctx), async {
@@ -799,6 +1048,23 @@ mod run_model_query_tests {
             assert_eq!(recorded.output_tokens, 5, "case {text:?}");
             assert_eq!(recorded.last_input_tokens, 0, "case {text:?}");
         }
+        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+        let rows: Vec<CostRecord> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), cases.len());
+        for (row, (_, charge)) in rows.iter().zip(cases) {
+            assert!(!row.attempt.as_ref().unwrap().accepted);
+            let source = if charge.is_some() {
+                CostSource::ProviderReported
+            } else {
+                CostSource::Estimated
+            };
+            assert_eq!(row.cost_source(), source);
+            // 80 input at $2/M and 5 output at $8/M give a $0.0002 estimate.
+            assert!((row.known_cost_usd().unwrap() - charge.unwrap_or(0.0002)).abs() < 1e-12);
+        }
     }
 
     #[tokio::test]
@@ -813,6 +1079,7 @@ mod run_model_query_tests {
                     extra_content: None,
                 }],
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(80),
                     output_tokens: Some(5),
                     cached_input_tokens: None,

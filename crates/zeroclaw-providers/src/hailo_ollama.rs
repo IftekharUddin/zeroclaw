@@ -1211,6 +1211,7 @@ impl HailoOllamaModelProvider {
     fn response_to_chat_response(response: ApiChatResponse) -> anyhow::Result<ChatResponse> {
         let usage = if response.prompt_eval_count.is_some() || response.eval_count.is_some() {
             Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: response.prompt_eval_count,
                 output_tokens: response.eval_count,
                 cached_input_tokens: None,

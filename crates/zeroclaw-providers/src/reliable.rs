@@ -4649,6 +4649,7 @@ mod tests {
                     requested_model: model.to_string(),
                     category: Some("test-category".to_string()),
                     usage: Some(Box::new(TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: None,
@@ -5754,6 +5755,7 @@ mod tests {
     fn terminal_usage_error() -> anyhow::Error {
         anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
             TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
@@ -5821,6 +5823,7 @@ mod tests {
                 text: (attempt > 0).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
@@ -5842,6 +5845,7 @@ mod tests {
                 text: (attempt > 0).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
@@ -5889,6 +5893,7 @@ mod tests {
                 text: None,
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
@@ -5910,6 +5915,7 @@ mod tests {
                 text: None,
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
@@ -8475,6 +8481,7 @@ mod tests {
             None,
             failures,
             Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
@@ -11395,6 +11402,7 @@ mod tests {
                 StreamingRecordMode::Error => stream::iter(vec![Err(Self::stream_error())]).boxed(),
                 StreamingRecordMode::UsageThenError => stream::iter(vec![
                     Ok(StreamEvent::Usage(TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(10),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -11684,6 +11692,7 @@ mod tests {
                     requested_model: model.to_string(),
                     category: Some("private-safety-category".to_string()),
                     usage: Some(Box::new(TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: Some(1),
@@ -12960,6 +12969,7 @@ mod tests {
             report.attempts()[0].outcome(),
             crate::dispatch::AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(7),
                     output_tokens: Some(3),
                     cached_input_tokens: Some(1),
@@ -13050,6 +13060,7 @@ mod tests {
         assert!(matches!(
             refusal.usage.as_deref(),
             Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(7),
                 output_tokens: Some(3),
                 cached_input_tokens: Some(1),

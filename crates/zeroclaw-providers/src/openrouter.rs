@@ -1,10 +1,10 @@
-use crate::compatible::sse_bytes_to_events;
+use crate::compatible::{UsageInfo, openrouter_sse_bytes_to_events};
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelInfo, ModelProvider, ProviderCapabilities, StreamError, StreamEvent, StreamOptions,
-    StreamResult, TokenUsage, ToolCall as ProviderToolCall,
+    StreamResult, ToolCall as ProviderToolCall,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
@@ -29,7 +29,7 @@ pub struct OpenRouterModelProvider {
     max_tokens: Option<u32>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     test_base_url: Option<String>,
 }
 
@@ -174,23 +174,11 @@ struct NativeChatResponse {
     usage: Option<UsageInfo>,
 }
 
-#[derive(Debug, Deserialize)]
-struct UsageInfo {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-    /// Per-category prompt-token breakdown. Only present when the upstream
-    /// provider returns cached-token accounting. Absent for providers that
-    /// do not support prompt caching.
-    #[serde(default)]
-    prompt_tokens_details: Option<PromptTokensDetails>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PromptTokensDetails {
-    #[serde(default)]
-    cached_tokens: Option<u64>,
+/// A rejected completion may still carry a billable observation.
+#[derive(Debug, thiserror::Error)]
+#[error("No response from OpenRouter")]
+pub(super) struct EmptyChoices {
+    pub(super) usage: Option<crate::traits::TokenUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,7 +210,7 @@ pub struct OpenRouterBuilder {
     max_tokens: Option<u32>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     test_base_url: Option<String>,
 }
 
@@ -266,8 +254,9 @@ impl OpenRouterBuilder {
         self
     }
 
-    #[cfg(test)]
-    fn test_base_url(mut self, base_url: &str) -> Self {
+    /// Route the real adapter to a recording transport in integration tests.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn test_base_url(mut self, base_url: &str) -> Self {
         self.test_base_url = Some(base_url.trim_end_matches('/').to_string());
         self
     }
@@ -286,6 +275,8 @@ impl OpenRouterBuilder {
             test_base_url: self
                 .test_base_url
                 .or_else(|| tests::FACTORY_URL.try_with(Clone::clone).ok()),
+            #[cfg(all(not(test), feature = "test-helpers"))]
+            test_base_url: self.test_base_url,
         }
     }
 }
@@ -301,7 +292,7 @@ impl OpenRouterModelProvider {
             max_tokens: None,
             extra_body: None,
             tool_result_image_policy: ToolResultImagePolicy::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-helpers"))]
             test_base_url: None,
         }
     }
@@ -636,6 +627,24 @@ impl OpenRouterModelProvider {
         MessageContent::Parts(parts)
     }
 
+    pub(super) fn decode_chat_response(body: &str) -> anyhow::Result<ProviderChatResponse> {
+        let response =
+            Self::parse_response_body::<NativeChatResponse>("OpenRouter", body, "native chat")?;
+        let usage = response.usage.map(UsageInfo::into_openrouter_usage);
+        let Some(choice) = response.choices.into_iter().next() else {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "openrouter: empty choices in response"
+            );
+            return Err(EmptyChoices { usage }.into());
+        };
+        let mut result = Self::parse_native_response(choice.message);
+        result.usage = usage;
+        Ok(result)
+    }
+
     fn parse_native_response(message: NativeResponseMessage) -> ProviderChatResponse {
         let reasoning_content = message.reasoning_content.clone();
         let tool_calls = message
@@ -763,7 +772,7 @@ impl OpenRouterModelProvider {
     }
 
     fn chat_completions_url(&self) -> String {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-helpers"))]
         if let Some(base_url) = self.test_base_url.as_deref() {
             return format!("{base_url}/chat/completions");
         }
@@ -1018,38 +1027,7 @@ impl ModelProvider for OpenRouterModelProvider {
         }
 
         let resp_body = Self::read_response_body("OpenRouter", response).await?;
-        let native_response = Self::parse_response_body::<NativeChatResponse>(
-            "OpenRouter",
-            &resp_body,
-            "native chat",
-        )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "openrouter: empty choices in response"
-                );
-                anyhow::Error::msg("No response from OpenRouter")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        Self::decode_chat_response(&resp_body)
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -1160,7 +1138,7 @@ impl ModelProvider for OpenRouterModelProvider {
                 return;
             }
 
-            let mut event_stream = sse_bytes_to_events(response, count_tokens);
+            let mut event_stream = openrouter_sse_bytes_to_events(response, count_tokens);
             while let Some(event) = event_stream.next().await {
                 if tx.send(event).await.is_err() {
                     break;
@@ -1259,38 +1237,7 @@ impl ModelProvider for OpenRouterModelProvider {
         }
 
         let resp_body = Self::read_response_body("OpenRouter", response).await?;
-        let native_response = Self::parse_response_body::<NativeChatResponse>(
-            "OpenRouter",
-            &resp_body,
-            "native chat",
-        )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "openrouter: empty choices in response"
-                );
-                anyhow::Error::msg("No response from OpenRouter")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        Self::decode_chat_response(&resp_body)
     }
 }
 
@@ -1426,6 +1373,59 @@ mod tests {
             .await
             .expect("stream should yield Final immediately");
         assert!(matches!(first, Ok(StreamEvent::Final)));
+    }
+
+    #[tokio::test]
+    async fn stream_preserves_separate_openrouter_token_and_charge_observations() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        for cost in [0.125, 0.0] {
+            let server = MockServer::start().await;
+            let frames = format!(
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":2}}}}\n\ndata: {{\"choices\":[],\"usage\":{{\"cost\":{cost}}}}}\n\ndata: [DONE]\n\n"
+            );
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(frames),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = OpenRouterModelProvider::builder("fixture")
+                .credential(Some("fixture"))
+                .test_base_url(&server.uri())
+                .build();
+            let messages = [ChatMessage::user("fixture")];
+            let mut stream = provider.stream_chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "fixture-model",
+                None,
+                StreamOptions::new(true),
+            );
+            let mut snapshot = crate::traits::TokenUsage::default();
+            let mut saw_final = false;
+            while let Some(event) = stream.next().await {
+                match event.unwrap() {
+                    StreamEvent::Usage(usage) => snapshot.update_snapshot(&usage),
+                    StreamEvent::Final => saw_final = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_final);
+            assert_eq!(snapshot.input_tokens, Some(10));
+            assert_eq!(snapshot.output_tokens, Some(2));
+            assert_eq!(snapshot.reported_cost_usd, Some(cost));
+        }
     }
 
     #[tokio::test]
@@ -2137,9 +2137,9 @@ data: [DONE]
             "usage": {"prompt_tokens": 42, "completion_tokens": 15}
         }"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let usage = resp.usage.unwrap();
-        assert_eq!(usage.prompt_tokens, Some(42));
-        assert_eq!(usage.completion_tokens, Some(15));
+        let usage = resp.usage.unwrap().into_openrouter_usage();
+        assert_eq!(usage.input_tokens, Some(42));
+        assert_eq!(usage.output_tokens, Some(15));
     }
 
     #[test]
@@ -2247,21 +2247,22 @@ data: [DONE]
             "completion_tokens": 500,
             "prompt_tokens_details": {"cached_tokens": 20000}
         }"#;
-        let usage: UsageInfo = serde_json::from_str(json).unwrap();
-        assert_eq!(usage.prompt_tokens, Some(25000));
-        assert_eq!(usage.completion_tokens, Some(500));
-        let details = usage
-            .prompt_tokens_details
-            .expect("prompt_tokens_details should deserialize");
-        assert_eq!(details.cached_tokens, Some(20000));
+        let usage = serde_json::from_str::<UsageInfo>(json)
+            .unwrap()
+            .into_openrouter_usage();
+        assert_eq!(usage.input_tokens, Some(25000));
+        assert_eq!(usage.output_tokens, Some(500));
+        assert_eq!(usage.cached_input_tokens, Some(20000));
     }
 
     #[test]
     fn usage_info_deserializes_without_prompt_tokens_details() {
         let json = r#"{"prompt_tokens": 100, "completion_tokens": 50}"#;
-        let usage: UsageInfo = serde_json::from_str(json).unwrap();
+        let usage = serde_json::from_str::<UsageInfo>(json)
+            .unwrap()
+            .into_openrouter_usage();
         assert!(
-            usage.prompt_tokens_details.is_none(),
+            usage.cached_input_tokens.is_none(),
             "absent field should deserialize to None (backward compat with providers without caching)"
         );
     }
@@ -2273,9 +2274,10 @@ data: [DONE]
             "completion_tokens": 50,
             "prompt_tokens_details": {}
         }"#;
-        let usage: UsageInfo = serde_json::from_str(json).unwrap();
-        let details = usage.prompt_tokens_details.unwrap();
-        assert!(details.cached_tokens.is_none());
+        let usage = serde_json::from_str::<UsageInfo>(json)
+            .unwrap()
+            .into_openrouter_usage();
+        assert!(usage.cached_input_tokens.is_none());
     }
 
     #[test]
@@ -2285,9 +2287,10 @@ data: [DONE]
             "completion_tokens": 50,
             "prompt_tokens_details": {"cached_tokens": 0}
         }"#;
-        let usage: UsageInfo = serde_json::from_str(json).unwrap();
-        let details = usage.prompt_tokens_details.unwrap();
-        assert_eq!(details.cached_tokens, Some(0));
+        let usage = serde_json::from_str::<UsageInfo>(json)
+            .unwrap()
+            .into_openrouter_usage();
+        assert_eq!(usage.cached_input_tokens, Some(0));
     }
 
     #[test]
@@ -2303,12 +2306,7 @@ data: [DONE]
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-            })
+            .map(UsageInfo::into_openrouter_usage)
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
@@ -2324,12 +2322,7 @@ data: [DONE]
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-            })
+            .map(UsageInfo::into_openrouter_usage)
             .expect("usage should be Some");
         assert!(
             usage.cached_input_tokens.is_none(),

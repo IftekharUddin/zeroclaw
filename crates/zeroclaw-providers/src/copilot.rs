@@ -480,6 +480,7 @@ impl CopilotModelProvider {
 
         let api_response: ApiChatResponse = response.json().await?;
         let usage = api_response.usage.map(|u| TokenUsage {
+            reported_cost_usd: None,
             input_tokens: u.prompt_tokens,
             output_tokens: u.completion_tokens,
             cached_input_tokens: None,

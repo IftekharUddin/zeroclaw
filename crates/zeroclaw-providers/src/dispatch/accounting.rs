@@ -54,6 +54,8 @@ pub(crate) struct DispatchNodeId(usize);
 
 #[derive(Debug)]
 struct Node {
+    id: uuid::Uuid,
+    occurred_at: chrono::DateTime<chrono::Utc>,
     parent: Option<DispatchNodeId>,
     provider_ref: String,
     model: String,
@@ -123,16 +125,21 @@ impl CallAccountingCollector {
         } else {
             None
         };
+        let call_id = uuid::Uuid::new_v4();
         let attempts = nodes
             .into_iter()
             .filter(|node| !node.composite && !node.suppressed)
-            .map(|node| {
-                AccountedAttempt::new(
-                    node.provider_ref,
-                    node.model,
-                    node.outcome
-                        .unwrap_or(AttemptUsageOutcome::OutcomeUnknown { observed: None }),
-                )
+            .zip(1u32..)
+            .map(|(node, attempt_ordinal)| AccountedAttempt {
+                id: node.id,
+                call_id,
+                attempt_ordinal,
+                occurred_at: node.occurred_at,
+                provider_ref: node.provider_ref,
+                model: node.model,
+                outcome: node
+                    .outcome
+                    .unwrap_or(AttemptUsageOutcome::OutcomeUnknown { observed: None }),
             })
             .collect();
         (attempts, successful_route)
@@ -216,6 +223,8 @@ impl AttemptLease {
                     .flatten();
                 let (provider_ref, model) = route.unwrap_or((provider_ref, model));
                 state.nodes.push(Node {
+                    id: uuid::Uuid::new_v4(),
+                    occurred_at: chrono::Utc::now(),
                     parent,
                     provider_ref,
                     model,
@@ -266,20 +275,23 @@ impl AttemptLease {
     }
 
     pub(crate) fn finish_error_with_usage(&self, usage: Option<TokenUsage>) {
-        let Some(usage) = usage else {
-            self.set_unknown();
-            return;
-        };
-        match classify_usage(Some(usage)) {
-            AttemptUsageOutcome::Complete(usage) => self.set_unknown_with_observed(Some(usage)),
-            AttemptUsageOutcome::Invalid { .. }
-            | AttemptUsageOutcome::Missing
-            | AttemptUsageOutcome::OutcomeUnknown { .. } => self.set_unknown_with_observed(None),
-        }
+        self.set_unknown_with_observed(usage);
     }
 
     pub(crate) fn observe_stream_usage(&self, usage: TokenUsage) {
-        self.set_outcome(classify_usage(Some(usage)));
+        let mut state = self.collector.lock();
+        if !state.closed
+            && let Some(node) = state.nodes.get_mut(self.node.0)
+            && !node.finalized
+        {
+            let mut snapshot = node
+                .outcome
+                .as_ref()
+                .and_then(AttemptUsageOutcome::observed_usage)
+                .unwrap_or_default();
+            snapshot.update_snapshot(&usage);
+            node.outcome = Some(classify_usage(Some(snapshot)));
+        }
     }
 
     pub(crate) fn finish_stream(&self) {
@@ -319,18 +331,6 @@ impl AttemptLease {
                         .and_then(AttemptUsageOutcome::observed_usage)
                 }),
             });
-        }
-    }
-
-    fn set_outcome(&self, outcome: AttemptUsageOutcome) {
-        let mut state = self.collector.lock();
-        if state.closed {
-            return;
-        }
-        if let Some(node) = state.nodes.get_mut(self.node.0)
-            && !node.finalized
-        {
-            node.outcome = Some(outcome);
         }
     }
 }
@@ -467,16 +467,14 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
             .rev()
             .find(|node| !node.composite && !node.finalized)
         {
-            node.outcome = Some(match classify_usage(Some(usage)) {
-                AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
-                    observed: Some(usage),
-                },
-                AttemptUsageOutcome::Invalid { .. } => {
-                    AttemptUsageOutcome::OutcomeUnknown { observed: None }
-                }
-                AttemptUsageOutcome::Missing | AttemptUsageOutcome::OutcomeUnknown { .. } => {
-                    AttemptUsageOutcome::OutcomeUnknown { observed: None }
-                }
+            let mut snapshot = node
+                .outcome
+                .as_ref()
+                .and_then(AttemptUsageOutcome::observed_usage)
+                .unwrap_or_default();
+            snapshot.update_snapshot(&usage);
+            node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(snapshot),
             });
         }
     });
@@ -494,14 +492,8 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
         }
         state.logical_success = false;
         if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite) {
-            node.outcome = Some(match classify_usage(Some(usage)) {
-                AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
-                    observed: Some(usage),
-                },
-                invalid @ AttemptUsageOutcome::Invalid { .. } => invalid,
-                AttemptUsageOutcome::Missing | AttemptUsageOutcome::OutcomeUnknown { .. } => {
-                    AttemptUsageOutcome::OutcomeUnknown { observed: None }
-                }
+            node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(usage),
             });
         }
     });
@@ -527,11 +519,21 @@ pub(crate) fn current_billable_usage() -> Option<TokenUsage> {
                     _ => None,
                 };
                 if let Some(usage) = usage {
-                    let input = usage.input_tokens?;
-                    let output = usage.output_tokens?;
+                    let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens)
+                    else {
+                        continue;
+                    };
+                    if !matches!(
+                        classify_usage(Some(usage.clone())),
+                        AttemptUsageOutcome::Complete(_)
+                    ) {
+                        continue;
+                    }
+
                     let cached = usage.cached_input_tokens.unwrap_or(0);
                     let creation = usage.cache_creation_input_tokens.unwrap_or(0);
                     let next = TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(input),
                         output_tokens: Some(output),
                         cached_input_tokens: Some(cached),
@@ -563,8 +565,13 @@ fn classify_usage(usage: Option<TokenUsage>) -> AttemptUsageOutcome {
     if usage.input_tokens.is_none()
         && usage.output_tokens.is_none()
         && usage.cached_input_tokens.is_none()
+        && usage.cache_creation_input_tokens.is_none()
     {
-        return AttemptUsageOutcome::Missing;
+        return if usage.reported_cost_usd.is_some() {
+            AttemptUsageOutcome::ChargeOnly(usage)
+        } else {
+            AttemptUsageOutcome::Missing
+        };
     }
     let Some(input) = usage.input_tokens else {
         return AttemptUsageOutcome::Invalid {
@@ -605,6 +612,7 @@ mod tests {
         assert!(matches!(classify_usage(None), AttemptUsageOutcome::Missing));
         assert!(matches!(
             classify_usage(Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: None,
                 output_tokens: None,
                 cached_input_tokens: None,
@@ -614,6 +622,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_usage(Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(0),
                 output_tokens: Some(0),
                 cached_input_tokens: Some(0),
@@ -623,6 +632,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_usage(Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: None,
                 output_tokens: Some(1),
                 cached_input_tokens: None,
@@ -635,6 +645,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_usage(Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 cached_input_tokens: Some(2),
@@ -647,6 +658,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_usage(Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(u64::MAX),
                 output_tokens: Some(1),
                 cached_input_tokens: None,
@@ -677,6 +689,7 @@ mod tests {
             AttemptUsageOutcome::OutcomeUnknown { observed: None }
         ));
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(10),
             output_tokens: Some(2),
             cached_input_tokens: None,
@@ -695,6 +708,7 @@ mod tests {
             })
             .await;
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(10),
             output_tokens: Some(2),
             cached_input_tokens: Some(1),
@@ -706,6 +720,7 @@ mod tests {
             report[0].outcome(),
             AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(10),
                     output_tokens: Some(2),
                     cached_input_tokens: Some(1),
@@ -716,7 +731,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_turns_unfinished_invalid_usage_into_unknown_without_a_lower_bound() {
+    async fn close_preserves_partial_counts_on_an_unfinished_attempt() {
         let collector = CallAccountingCollector::default();
         let lease = collector
             .scope(async {
@@ -725,6 +740,7 @@ mod tests {
             })
             .await;
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: None,
             output_tokens: Some(2),
             cached_input_tokens: None,
@@ -734,12 +750,18 @@ mod tests {
         let (report, _) = collector.close();
         assert!(matches!(
             report[0].outcome(),
-            AttemptUsageOutcome::OutcomeUnknown { observed: None }
+            AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(TokenUsage {
+                    input_tokens: None,
+                    output_tokens: Some(2),
+                    ..
+                })
+            }
         ));
     }
 
     #[tokio::test]
-    async fn runtime_interruption_cannot_restore_invalid_usage_after_an_unresolved_stream_end() {
+    async fn runtime_interruption_preserves_observed_output_when_input_is_missing() {
         let collector = CallAccountingCollector::default();
         collector
             .scope(async {
@@ -747,6 +769,7 @@ mod tests {
                     AttemptLease::begin("configured.provider".to_string(), "model".to_string())
                         .expect("scoped first poll creates a lease");
                 let invalid = TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: None,
                     output_tokens: Some(2),
                     cached_input_tokens: None,
@@ -761,7 +784,13 @@ mod tests {
         let (report, _) = collector.close();
         assert!(matches!(
             report[0].outcome(),
-            AttemptUsageOutcome::OutcomeUnknown { observed: None }
+            AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(TokenUsage {
+                    input_tokens: None,
+                    output_tokens: Some(2),
+                    ..
+                })
+            }
         ));
     }
 
@@ -800,6 +829,7 @@ mod tests {
             .await;
         lease.finish_stream();
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(10),
             output_tokens: Some(2),
             cached_input_tokens: None,
@@ -821,12 +851,14 @@ mod tests {
             .await;
 
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(10),
             output_tokens: Some(2),
             cached_input_tokens: Some(1),
             cache_creation_input_tokens: None,
         });
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(15),
             output_tokens: Some(3),
             cached_input_tokens: Some(2),
@@ -838,6 +870,7 @@ mod tests {
             report[0].outcome(),
             AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(15),
                     output_tokens: Some(3),
                     cached_input_tokens: Some(2),
@@ -859,6 +892,7 @@ mod tests {
 
         let (report, _) = collector.close();
         lease.observe_stream_usage(TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(99),
             output_tokens: Some(1),
             cached_input_tokens: None,
@@ -913,6 +947,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             writer_barrier.wait();
             lease.observe_stream_usage(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(9),
                 output_tokens: Some(1),
                 cached_input_tokens: None,

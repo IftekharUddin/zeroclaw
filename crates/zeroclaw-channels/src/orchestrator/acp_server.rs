@@ -33,7 +33,7 @@ use zeroclaw_runtime::cost::CostTracker;
 use zeroclaw_runtime::tools::CanvasStore;
 
 use super::acp_embedded;
-use super::consolidation::build_consolidation_model;
+use super::consolidation::{build_consolidation_model, consolidate_chat_turn, scope_chat_cost};
 use crate::acp_channel::AcpChannel;
 
 /// Tool name of the structured, replay-only cancellation event a client-cancel
@@ -68,6 +68,14 @@ const FAILURE_TURN_SENTINEL: &str = "zeroclaw.acp.turn-failed.v1";
 /// rows, so replay follows the provenance instead of a scalar position.
 type SeededMessage = (ConversationMessage, usize);
 
+struct ConsolidationTarget {
+    memory: Arc<dyn Memory>,
+    provider_ref: String,
+    model: String,
+    turn_id: String,
+    cost: Option<zeroclaw_runtime::agent::cost::ToolLoopCostTrackingContext>,
+}
+
 /// Terminal result of a `session/prompt` turn, returned by the per-session turn
 /// task after it has already persisted the outcome's transcript while holding
 /// the session lock. The outer handler only needs to render the client-facing
@@ -81,7 +89,7 @@ enum TerminalOutcome {
         final_context_limits: Option<ResolvedContextLimits>,
         fallback_limits: Option<ResolvedContextLimits>,
         safeguard_fallback: Option<SafeguardFallbackNotice>,
-        consolidation_target: Option<(Arc<dyn Memory>, String, String)>,
+        consolidation_target: Option<Box<ConsolidationTarget>>,
     },
     Cancelled {
         persist_error: Option<String>,
@@ -2415,7 +2423,7 @@ impl AcpServer {
                 zeroclaw_runtime::agent::loop_::scope_session_key(
                     Some(session_id_for_task),
                     zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                        cost_context,
+                        cost_context.clone(),
                         session
                             .agent
                             .turn_streamed_with_steering_state(
@@ -2480,7 +2488,13 @@ impl AcpServer {
                             .context_limits_for_route(&success.provider_name, &success.model)
                     });
                     let consolidation_target = session.consolidation_memory.as_ref().map(|memory| {
-                        (Arc::clone(memory), live_provider_ref.clone(), live_model)
+                        Box::new(ConsolidationTarget {
+                            memory: Arc::clone(memory),
+                            provider_ref: live_provider_ref.clone(),
+                            model: live_model,
+                            turn_id: success.turn_id,
+                            cost: cost_context,
+                        })
                     });
                     TerminalOutcome::Success {
                         response: success.response,
@@ -2783,15 +2797,15 @@ impl AcpServer {
 
         // Fire-and-forget post-turn memory consolidation for sessions with a
         // real memory store and `auto_save` enabled (e.g. WebChat sessions).
-        if let Some((mem, consolidation_provider_ref, consolidation_model)) = consolidation_target {
+        if let Some(target) = consolidation_target {
             let consolidation_config = self.config_snapshot();
-            let memory_config = consolidation_config.memory.clone();
+            let consolidation_session = session_id.clone();
             let assistant_resp = result_text.clone();
             zeroclaw_spawn::spawn!(async move {
                 let Some((model_provider, model, temperature)) = build_consolidation_model(
                     &consolidation_config,
-                    &consolidation_provider_ref,
-                    &consolidation_model,
+                    &target.provider_ref,
+                    &target.model,
                 ) else {
                     ::zeroclaw_log::record!(
                         DEBUG,
@@ -2801,16 +2815,23 @@ impl AcpServer {
                     );
                     return;
                 };
-                if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
-                    model_provider.as_ref(),
-                    &model,
+                let access = zeroclaw_runtime::agent::loop_::ResolvedModelAccess {
+                    model_provider: model_provider.as_ref(),
+                    provider_name: &target.provider_ref,
+                    model: &model,
+                    dispatch_model: &model,
                     temperature,
-                    mem.as_ref(),
-                    &memory_config,
+                };
+                let work = consolidate_chat_turn(
+                    &access,
+                    target.memory.as_ref(),
+                    &consolidation_config.memory,
                     &user_prompt_for_consolidation,
                     &assistant_resp,
-                )
-                .await
+                );
+                if let Err(e) = scope_chat_cost(
+                    consolidation_session, &target.turn_id, target.cost, work,
+                ).await
                 {
                     ::zeroclaw_log::record!(
                         DEBUG,
@@ -11893,6 +11914,49 @@ mod tests {
             ));
             assert!(channels.get_channel(foreign).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn webchat_consolidation_records_all_provider_requests_in_the_originating_turn() {
+        use crate::orchestrator::consolidation::tests::{
+            assert_consolidation_rows, mock_consolidation_provider,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = make_test_config(dir.path());
+        config.memory.backend = "sqlite".into();
+        config.memory.auto_save = true;
+        config.agents.insert(
+            "test-agent".into(),
+            dispatchable_test_agent("custom.fixture"),
+        );
+        let mock = mock_consolidation_provider(&mut config, 2).await;
+        let tracker = Arc::new(CostTracker::new(config.cost.clone(), dir.path()).unwrap());
+        let (writer, _reader) = mpsc::channel(64);
+        let server = AcpServer::new_with_writer(config, AcpServerConfig::default(), writer)
+            .with_allow_webchat_policy(true)
+            .with_cost_tracker(Some(tracker));
+        let created = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": dir.path(), "agentAlias": "test-agent", "interactionSurface": "webchat"
+            }))
+            .await
+            .unwrap();
+        let session = created["sessionId"].as_str().unwrap();
+        server
+            .handle_session_prompt(
+                &serde_json::json!({"sessionId":session,"prompt":"Please remember the fixture."}),
+                &serde_json::json!(1),
+            )
+            .await
+            .unwrap();
+        assert_consolidation_rows(
+            dir.path(),
+            session,
+            zeroclaw_config::cost::CostSource::Estimated,
+            &[(50, 10, 0.06), (30, 5, 0.035)],
+        )
+        .await;
+        mock.verify().await;
     }
 
     #[tokio::test]

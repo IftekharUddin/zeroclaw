@@ -108,6 +108,7 @@ mod tests {
             text: Some("Hello".into()),
             tool_calls: vec![],
             usage: Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(100),
                 output_tokens: Some(50),
                 cached_input_tokens: None,

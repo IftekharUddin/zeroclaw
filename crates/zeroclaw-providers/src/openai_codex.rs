@@ -748,6 +748,7 @@ pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage>
 
     (input_tokens.is_some() || output_tokens.is_some() || cached_input_tokens.is_some()).then_some(
         TokenUsage {
+            reported_cost_usd: None,
             input_tokens,
             output_tokens,
             cached_input_tokens,
@@ -2451,6 +2452,7 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [StreamEvent::Usage(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(120),
                 cached_input_tokens: Some(45),
                 cache_creation_input_tokens: None,

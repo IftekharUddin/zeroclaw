@@ -1779,6 +1779,7 @@ mod tests {
                     extra_content: None,
                 }],
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(13),
                     output_tokens: Some(7),
                     cached_input_tokens: None,

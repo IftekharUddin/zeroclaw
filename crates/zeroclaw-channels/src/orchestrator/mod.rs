@@ -666,13 +666,6 @@ fn interrupt_on_new_message_enabled(
 }
 
 #[derive(Clone)]
-struct ChannelCostTrackingState {
-    tracker: Arc<zeroclaw_runtime::cost::CostTracker>,
-    model_provider_pricing: Arc<zeroclaw_runtime::agent::cost::ModelProviderPricing>,
-    agent_alias: Arc<String>,
-}
-
-#[derive(Clone)]
 struct ChannelRuntimeContext {
     channels_by_name: Arc<HashMap<String, Arc<dyn Channel>>>,
     model_provider: Arc<dyn ModelProvider>,
@@ -741,7 +734,7 @@ struct ChannelRuntimeContext {
     security: Arc<SecurityPolicy>,
     activated_tools:
         Option<std::sync::Arc<std::sync::Mutex<zeroclaw_runtime::tools::ActivatedToolSet>>>,
-    cost_tracking: Option<ChannelCostTrackingState>,
+    cost_tracking: Option<Arc<zeroclaw_runtime::cost::CostTracker>>,
     pacing: zeroclaw_config::schema::PacingConfig,
     max_tool_result_chars: usize,
     context_token_budget: usize,
@@ -5866,11 +5859,10 @@ impl AssistantChannelOutcome {
 }
 
 async fn classify_channel_reply_intent(
-    model_provider: &dyn ModelProvider,
+    access: &ResolvedModelAccess<'_>,
     system_prompt: &str,
     history: &[ChatMessage],
-    model: &str,
-    temperature: Option<f64>,
+    track_cost: bool,
 ) -> anyhow::Result<AssistantChannelOutcome> {
     let mut convo = String::from(
         "Decide whether the assistant should send any visible reply to the latest inbound \
@@ -5910,9 +5902,31 @@ async fn classify_channel_reply_intent(
         let _ = writeln!(convo, "[{role}] {safe_content}");
     }
 
-    let response = ProviderDispatch::from_ref(model_provider)
-        .chat_with_system(Some(system_prompt), &convo, model, temperature)
-        .await?;
+    // The structured chat response carries the usage discarded by the text-only
+    // classifier interface. Keep that interface for unmetered callers.
+    let response = if track_cost {
+        let messages = [ChatMessage::system(system_prompt), ChatMessage::user(convo)];
+        let result = access
+            .run_model_query(
+                zeroclaw_providers::ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                &mut Vec::new(),
+            )
+            .await?;
+        result.text.unwrap_or_default()
+    } else {
+        ProviderDispatch::from_ref(access.model_provider)
+            .chat_with_system(
+                Some(system_prompt),
+                &convo,
+                access.dispatch_model,
+                access.temperature,
+            )
+            .await?
+    };
     Ok(parse_reply_intent(&response))
 }
 
@@ -9995,6 +10009,15 @@ async fn process_channel_message_body(
         None
     };
 
+    let cost_tracking_context = ctx.cost_tracking.as_ref().map(|tracker| {
+        zeroclaw_runtime::agent::cost::tool_loop_cost_tracking_context_from_tracker(
+            &runtime_defaults.config,
+            &ctx.agent_alias,
+            Arc::clone(tracker),
+        )
+    });
+    let turn_id = uuid::Uuid::new_v4().to_string();
+
     // ── Reply-intent precheck ────────────────────────────────────────
     let direct_message = target_channel
         .as_ref()
@@ -10046,32 +10069,39 @@ async fn process_channel_message_body(
                 } else {
                     None
                 };
-                let (classifier_provider_arc, classifier_model_owned, classifier_temperature): (
-                    Arc<dyn ModelProvider>,
-                    String,
-                    Option<f64>,
-                ) = configured_classifier.unwrap_or_else(|| {
-                    (
-                        Arc::clone(&active_model_provider),
-                        route.model.clone(),
-                        None,
-                    )
-                });
-
+                let classifier_ref = if configured_classifier.is_some() {
+                    ctx.agent_cfg.classifier_provider.as_str()
+                } else {
+                    route.model_provider.as_str()
+                };
+                let (classifier_provider_arc, classifier_model_owned, classifier_temperature) =
+                    configured_classifier.unwrap_or_else(|| {
+                        (Arc::clone(&active_model_provider), route.model.clone(), None)
+                    });
+                let access = ResolvedModelAccess {
+                    model_provider: classifier_provider_arc.as_ref(),
+                    provider_name: classifier_ref,
+                    model: &classifier_model_owned,
+                    dispatch_model: &classifier_model_owned,
+                    temperature: classifier_temperature.or(runtime_defaults.defaults.temperature),
+                };
                 let started = Instant::now();
-                let precheck_future =
-                    zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
-                        attempt_allowlist.clone(),
-                        classify_channel_reply_intent(
-                            classifier_provider_arc.as_ref(),
-                            history[0].content.as_str(),
-                            &history,
-                            classifier_model_owned.as_str(),
-                            classifier_temperature.or(runtime_defaults.defaults.temperature),
-                        ),
+                let precheck_future = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
+                    attempt_allowlist.clone(),
+                    classify_channel_reply_intent(
+                        &access,
+                        history[0].content.as_str(),
+                        &history,
+                        cost_tracking_context.is_some(),
+                    ),
                 );
-                match tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future)
-                    .await
+                match consolidation::scope_chat_cost(
+                    history_key.clone(),
+                    &turn_id,
+                    cost_tracking_context.clone(),
+                    tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future),
+                )
+                .await
                 {
                     Ok(Ok(outcome)) => {
                         ::zeroclaw_log::record!(
@@ -10499,13 +10529,6 @@ async fn process_channel_message_body(
         ctx.max_tool_iterations,
         scale_cap,
     );
-    let cost_tracking_context = ctx.cost_tracking.clone().map(|state| {
-        zeroclaw_runtime::agent::loop_::ToolLoopCostTrackingContext::new(
-            state.tracker,
-            state.model_provider_pricing,
-        )
-        .with_agent_alias(state.agent_alias.as_str())
-    });
     let llm_call_start = Instant::now();
     #[allow(clippy::cast_possible_truncation)]
     let elapsed_before_llm_ms = started_at.elapsed().as_millis() as u64;
@@ -10533,7 +10556,6 @@ async fn process_channel_message_body(
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
     }
-    let turn_id = uuid::Uuid::new_v4().to_string();
     // This frame owns the turn id and the model-switch retry below, so it
     // backstops the turn's elicitation hint record: a switch handoff whose
     // provider resolution or construction fails never re-enters the loop,
@@ -11116,17 +11138,19 @@ async fn process_channel_message_body(
                 let user_msg = msg.content.clone();
                 let assistant_resp = history_response.clone();
                 let autosave_lease = turn_lease.clone();
+                let session = history_key.clone();
+                let turn = turn_id.clone();
+                let cost = cost_tracking_context.clone();
                 zeroclaw_spawn::spawn!(async move {
                     let _lease = autosave_lease;
-                    if let Err(e) = memory_strategy
-                        .consolidate_turn(
-                            &user_msg,
-                            &assistant_resp,
-                            model_provider.as_ref(),
-                            &model,
-                            temperature,
-                        )
-                        .await
+                    let work = memory_strategy.consolidate_turn(
+                        &user_msg,
+                        &assistant_resp,
+                        model_provider.as_ref(),
+                        &model,
+                        temperature,
+                    );
+                    if let Err(e) = consolidation::scope_chat_cost(session, &turn, cost, work).await
                     {
                         ::zeroclaw_log::record!(
                             DEBUG,
@@ -17826,16 +17850,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             cost_tracking: zeroclaw_runtime::cost::CostTracker::get_or_init_global(
                 config.cost.clone(),
                 &config.data_dir,
-            )
-            .map(|tracker| {
-                let by_type =
-                    zeroclaw_runtime::agent::cost::build_type_level_model_provider_pricing(&config);
-                ChannelCostTrackingState {
-                    tracker,
-                    model_provider_pricing: Arc::new(by_type),
-                    agent_alias: Arc::new(agent_alias.clone()),
-                }
-            }),
+            ),
             pacing: config.pacing.clone(),
             max_tool_result_chars: agent.resolved.max_tool_result_chars,
             context_token_budget: agent.resolved.effective_context_budget(),
@@ -48389,6 +48404,68 @@ api_key = "other-key"
         run_channel_dispatch_test(|| {
             Box::pin(assert_process_channel_message_refreshes_available_skills_after_new_session())
         });
+    }
+
+    #[tokio::test]
+    async fn native_consolidation_records_all_provider_requests_in_the_originating_turn() {
+        use super::consolidation::tests::{assert_consolidation_rows, mock_consolidation_provider};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: dir.path().to_path_buf(),
+            config_path: dir.path().join("config.toml"),
+            ..Default::default()
+        };
+        let mock = mock_consolidation_provider(&mut config, 3).await;
+        // This profile only prices input. The same family's other account has
+        // an output rate for this model that must never enter these two rows.
+        let profile = config.providers.models.custom.get_mut("fixture").unwrap();
+        let mut other = profile.clone();
+        other.base.pricing.retain(|key, _| key.ends_with(".output"));
+        profile
+            .base
+            .pricing
+            .retain(|key, _| key.ends_with(".input"));
+        config.providers.models.custom.insert("other".into(), other);
+        let (provider, _, _) =
+            consolidation::build_consolidation_model(&config, "custom.fixture", "test-model")
+                .unwrap();
+        let provider: Arc<dyn ModelProvider> = provider.into();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::new(RecordingChannel::default()),
+            provider.clone(),
+            config.clone(),
+            Default::default(),
+            "custom.fixture",
+            None,
+        );
+        let state = Arc::get_mut(&mut ctx).unwrap();
+        state
+            .provider_cache
+            .lock()
+            .unwrap()
+            .insert("custom.fixture".into(), provider);
+        state.auto_save_memory = true;
+        state.cost_tracking = Some(Arc::new(
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), dir.path()).unwrap(),
+        ));
+        let message = ChannelMessage {
+            channel: "test-channel".into(),
+            sender: "test-sender".into(),
+            reply_target: "fixture-chat".into(),
+            id: "fixture".into(),
+            content: "Please remember this long enough fixture for the next conversation.".into(),
+            ..Default::default()
+        };
+        let session = runtime_conversation_history_key(&ctx, &message);
+        process_channel_message(ctx, message, CancellationToken::new()).await;
+        assert_consolidation_rows(
+            dir.path(),
+            &session,
+            zeroclaw_config::cost::CostSource::PartialEstimate,
+            &[(20, 3, 0.02), (50, 10, 0.05), (30, 5, 0.03)],
+        )
+        .await;
+        mock.verify().await;
     }
 
     #[tokio::test]

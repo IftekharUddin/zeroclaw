@@ -1959,7 +1959,9 @@ impl ApiChatResponseEnvelope {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-struct UsageInfo {
+pub(super) struct UsageInfo {
+    #[serde(default, deserialize_with = "deserialize_reported_charge")]
+    cost: Option<f64>,
     #[serde(default)]
     prompt_tokens: Option<u64>,
     #[serde(default)]
@@ -1986,13 +1988,37 @@ struct UsageInfo {
 struct PromptTokensDetails {
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cached_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    cache_write_tokens: Option<u64>,
     /// Cache-write tokens reported by translating gateways that forward
     /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cache_creation_input_tokens: Option<u64>,
 }
 
+fn deserialize_reported_charge<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_f64()
+        .filter(|amount| amount.is_finite() && *amount >= 0.0))
+}
+
 impl UsageInfo {
+    /// Only OpenRouter defines these fields as its USD charge and prompt writes.
+    pub(super) fn into_openrouter_usage(self) -> zeroclaw_api::model_provider::TokenUsage {
+        let charge = self.cost;
+        let writes = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cache_write_tokens);
+        let mut usage = self.into_provider_usage();
+        usage.reported_cost_usd = charge;
+        usage.cache_creation_input_tokens = writes.or(usage.cache_creation_input_tokens);
+        usage
+    }
+
     /// Cached-read tokens across the three coexisting provider shapes.
     /// Precedence: Anthropic `cache_read_input_tokens` (upstream-reported
     /// on translated routes) over DeepSeek `prompt_cache_hit_tokens` over
@@ -2029,6 +2055,7 @@ impl UsageInfo {
         let cached_input_tokens = self.cached_input_tokens();
         let cache_creation_input_tokens = self.cache_creation_input_tokens();
         zeroclaw_api::model_provider::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
             cached_input_tokens,
@@ -2880,8 +2907,8 @@ fn sse_bytes_to_chunks(
     .boxed()
 }
 
-/// Convert SSE byte stream to structured streaming events.
-pub(crate) fn sse_bytes_to_events(
+/// Decode OpenRouter's chat-completions stream, including its USD charge.
+pub(crate) fn openrouter_sse_bytes_to_events(
     response: reqwest::Response,
     count_tokens: bool,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
@@ -2890,6 +2917,7 @@ pub(crate) fn sse_bytes_to_events(
         count_tokens,
         false,
         super::StreamIdleBound::Fixed(super::STREAM_IDLE_TIMEOUT),
+        UsageInfo::into_openrouter_usage,
     )
 }
 
@@ -2898,6 +2926,7 @@ fn sse_bytes_to_events_for_contract(
     count_tokens: bool,
     targets_mistral_tool_call_contract: bool,
     idle_timeout: super::StreamIdleBound,
+    decode_usage: fn(UsageInfo) -> zeroclaw_api::model_provider::TokenUsage,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
@@ -3000,7 +3029,7 @@ fn sse_bytes_to_events_for_contract(
                         }
 
                         if let Some(usage) = chunk.usage.clone() {
-                            let token_usage = usage.into_provider_usage();
+                            let token_usage = decode_usage(usage);
                             if tx.send(Ok(StreamEvent::Usage(token_usage))).await.is_err() {
                                 return;
                             }
@@ -5117,6 +5146,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 count_tokens,
                 targets_mistral_tool_call_contract,
                 idle_timeout,
+                UsageInfo::into_provider_usage,
             );
             while let Some(event) = event_stream.next().await {
                 if tx.send(event).await.is_err() {
@@ -10202,7 +10232,7 @@ mod tests {
     }
 
     async fn collect_stream_events(body: &'static str) -> Vec<StreamResult<StreamEvent>> {
-        let mut stream = sse_bytes_to_events(sse_response(body), false);
+        let mut stream = openrouter_sse_bytes_to_events(sse_response(body), false);
         let mut events = Vec::new();
         while let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
@@ -10279,7 +10309,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
         )
         .await;
-        let mut stream = sse_bytes_to_events(response, false);
+        let mut stream = openrouter_sse_bytes_to_events(response, false);
         let mut saw_final = false;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -10336,7 +10366,9 @@ mod tests {
                 .body(reqwest::Body::from(body))
                 .expect("test response should build"),
         );
-        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        let events: Vec<_> = openrouter_sse_bytes_to_events(response, false)
+            .collect()
+            .await;
         assert!(
             !events
                 .iter()
@@ -18277,15 +18309,21 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
-            .filter_map(|item| async move {
-                match item.ok()? {
-                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
-                    _ => None,
-                }
-            })
-            .collect()
-            .await;
+        let events: Vec<String> = sse_bytes_to_events_for_contract(
+            resp2,
+            false,
+            false,
+            bound,
+            UsageInfo::into_provider_usage,
+        )
+        .filter_map(|item| async move {
+            match item.ok()? {
+                StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                _ => None,
+            }
+        })
+        .collect()
+        .await;
         assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
 
         // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid
@@ -18315,7 +18353,7 @@ mod tests {
                             && tail.delta == "tail" && !tail.is_final && end.is_final),
                     "width {width}: {chunks:?}"
                 );
-                let events: Vec<_> = sse_bytes_to_events(response(), false)
+                let events: Vec<_> = openrouter_sse_bytes_to_events(response(), false)
                     .try_collect()
                     .await
                     .unwrap();

@@ -159,6 +159,9 @@ pub struct ToolCall {
 
 #[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
+    /// Total charge reported by this provider for this physical request, in USD.
+    /// Independent of token counts. A measured zero is a known charge.
+    pub reported_cost_usd: Option<f64>,
     /// Total prompt size: uncached + cached input tokens (including the
     /// cache-write subset when the provider reports it separately).
     pub input_tokens: Option<u64>,
@@ -173,6 +176,20 @@ pub struct TokenUsage {
     /// `prompt_tokens_details.cache_creation_input_tokens`). Providers
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Update cumulative observations for the same physical request. Different
+    /// fields can arrive in different stream packets.
+    pub fn update_snapshot(&mut self, latest: &Self) {
+        self.reported_cost_usd = latest.reported_cost_usd.or(self.reported_cost_usd);
+        self.input_tokens = latest.input_tokens.or(self.input_tokens);
+        self.output_tokens = latest.output_tokens.or(self.output_tokens);
+        self.cached_input_tokens = latest.cached_input_tokens.or(self.cached_input_tokens);
+        self.cache_creation_input_tokens = latest
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+    }
 }
 
 /// An LLM response that may contain text, tool calls, or both.

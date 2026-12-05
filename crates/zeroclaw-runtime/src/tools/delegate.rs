@@ -24163,6 +24163,7 @@ command = "rm independent-delegate-marker"
             ]),
         )]));
         let usage = TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(1_000),
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
@@ -25546,6 +25547,7 @@ command = "rm independent-delegate-marker"
                     extra_content: None,
                 }],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(1_000),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
@@ -25665,6 +25667,7 @@ command = "rm independent-delegate-marker"
                     extra_content: None,
                 }],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(4_000),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,

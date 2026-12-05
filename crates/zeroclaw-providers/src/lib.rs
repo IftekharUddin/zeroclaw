@@ -73,8 +73,8 @@ pub fn model_refusal_from_error(error: &anyhow::Error) -> Option<&AnthropicRefus
 
 /// Return billed usage carried by a rejected provider result.
 ///
-/// Reliable's aggregate is authoritative when present; a leaf refusal's own
-/// usage is the fallback for direct-provider and interrupted-stream paths.
+/// Prefer Reliable's aggregate when present. A rejected leaf can also carry
+/// its own usage, including a charge from a response with no choices.
 pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&traits::TokenUsage> {
     error
         .chain()
@@ -88,6 +88,11 @@ pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&trait
                 cause
                     .downcast_ref::<AnthropicRefusalError>()
                     .and_then(|refusal| refusal.usage.as_deref())
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<openrouter::EmptyChoices>()
+                            .and_then(|empty| empty.usage.as_ref())
+                    })
             })
         })
 }

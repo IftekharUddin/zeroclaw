@@ -18888,6 +18888,7 @@ Let me check the result."#;
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(1_000),
                     output_tokens: Some(200),
                     cached_input_tokens: None,
@@ -19001,6 +19002,7 @@ Let me check the result."#;
             text: Some("   ".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(80),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
@@ -19012,6 +19014,7 @@ Let me check the result."#;
             text: Some("accepted response".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(80),
                 output_tokens: Some(7),
                 cached_input_tokens: None,
@@ -19218,6 +19221,7 @@ Let me check the result."#;
             ),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(60),
                 output_tokens: Some(4),
                 cached_input_tokens: None,
@@ -19229,6 +19233,7 @@ Let me check the result."#;
             text: Some("accepted response".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(80),
                 output_tokens: Some(7),
                 cached_input_tokens: None,
@@ -19595,6 +19600,7 @@ Let me check the result."#;
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(500),
                     output_tokens: Some(100),
                     cached_input_tokens: None,
@@ -20132,6 +20138,7 @@ Let me check the result."#;
                 text: Some("Nothing to save.".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(800),
                     output_tokens: Some(120),
                     cached_input_tokens: None,
@@ -20206,6 +20213,7 @@ Let me check the result."#;
                 text: Some("should not be reached".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(800),
                     output_tokens: Some(120),
                     cached_input_tokens: None,
@@ -20330,6 +20338,7 @@ Let me check the result."#;
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(1_000_000),
                         output_tokens: Some(10),
                         cached_input_tokens: None,
@@ -20402,6 +20411,7 @@ Let me check the result."#;
                 ),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(800),
                     output_tokens: Some(120),
                     cached_input_tokens: None,
@@ -22090,6 +22100,7 @@ Let me check the result."#;
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(post_hook_estimate as u64 * 4),
                         output_tokens: Some(10),
                         cached_input_tokens: None,
@@ -22696,6 +22707,7 @@ Let me check the result."#;
                         Vec::new()
                     },
                     usage: first.then_some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(estimated as u64 * self.usage_multiplier),
                         output_tokens: Some(10),
                         cached_input_tokens: None,

@@ -1464,6 +1464,7 @@ impl BedrockModelProvider {
         let mut tool_calls = Vec::new();
 
         let usage = response.usage.map(|u| TokenUsage {
+            reported_cost_usd: None,
             input_tokens: u.input_tokens,
             output_tokens: u.output_tokens,
             cached_input_tokens: None,

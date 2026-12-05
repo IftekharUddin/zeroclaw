@@ -66,6 +66,32 @@ pub async fn consolidate_turn(
     user_message: &str,
     assistant_response: &str,
 ) -> anyhow::Result<()> {
+    consolidate_turn_with_query(
+        memory,
+        memory_config,
+        user_message,
+        assistant_response,
+        |system, prompt| async move {
+            ProviderDispatch::from_ref(model_provider)
+                .chat_with_system(Some(system), &prompt, model, temperature)
+                .await
+        },
+    )
+    .await
+}
+
+/// Run the same extraction and memory writes with the caller's model dispatch.
+/// Chat transports can supply their accounted one-shot path and budget scope.
+pub async fn consolidate_turn_with_query<Fut>(
+    memory: &dyn Memory,
+    memory_config: &MemoryConfig,
+    user_message: &str,
+    assistant_response: &str,
+    query: impl FnOnce(&'static str, String) -> Fut,
+) -> anyhow::Result<()>
+where
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
     let turn_text = format!(
         "User: {}\nAssistant: {}",
         strip_media_markers(user_message),
@@ -95,9 +121,7 @@ pub async fn consolidate_turn(
         CONSOLIDATION_SYSTEM_PROMPT
     };
 
-    let raw = ProviderDispatch::from_ref(model_provider)
-        .chat_with_system(Some(system_prompt), &truncated, model, temperature)
-        .await?;
+    let raw = query(system_prompt, truncated).await?;
 
     let result: ConsolidationResult = parse_consolidation_response(&raw, &turn_text);
 

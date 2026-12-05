@@ -13,6 +13,21 @@ use zeroclaw_api::model_provider::{
 };
 
 pub(crate) mod accounting;
+mod settlement;
+
+tokio::task_local! { static ORIGIN_TURN: String; }
+
+/// In-turn provider calls, including a final summary or nested loop, inherit the ingress turn.
+pub async fn scope_accounting_turn<F: Future>(turn_id: &str, future: F) -> F::Output {
+    if ORIGIN_TURN.try_with(|_| ()).is_ok() {
+        return future.await;
+    }
+    ORIGIN_TURN.scope(turn_id.to_owned(), future).await
+}
+
+pub fn accounting_turn_id() -> Option<String> {
+    ORIGIN_TURN.try_with(Clone::clone).ok()
+}
 
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +42,7 @@ pub enum InvalidUsageReason {
 #[derive(Debug, Clone)]
 pub enum AttemptUsageOutcome {
     Complete(crate::traits::TokenUsage),
+    ChargeOnly(crate::traits::TokenUsage),
     Missing,
     Invalid {
         observed: crate::traits::TokenUsage,
@@ -47,32 +63,37 @@ pub enum CallAccountingState {
 }
 
 impl AttemptUsageOutcome {
-    fn observed_usage(&self) -> Option<crate::traits::TokenUsage> {
+    pub fn observation(&self) -> Option<&crate::traits::TokenUsage> {
         match self {
-            Self::Complete(usage) => Some(usage.clone()),
-            Self::OutcomeUnknown { observed } => observed.clone(),
-            Self::Missing | Self::Invalid { .. } => None,
+            Self::Complete(usage)
+            | Self::ChargeOnly(usage)
+            | Self::Invalid {
+                observed: usage, ..
+            } => Some(usage),
+            Self::OutcomeUnknown { observed } => observed.as_ref(),
+            Self::Missing => None,
         }
+    }
+
+    fn observed_usage(&self) -> Option<crate::traits::TokenUsage> {
+        self.observation().cloned()
     }
 }
 
 /// One actual physical provider leaf, in first-poll order.
 #[derive(Debug, Clone)]
 pub struct AccountedAttempt {
+    /// Stable ledger row ID, allocated when the dispatch is first polled.
+    pub id: uuid::Uuid,
+    pub call_id: uuid::Uuid,
+    pub attempt_ordinal: u32,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
     provider_ref: String,
     model: String,
     outcome: AttemptUsageOutcome,
 }
 
 impl AccountedAttempt {
-    pub(crate) fn new(provider_ref: String, model: String, outcome: AttemptUsageOutcome) -> Self {
-        Self {
-            provider_ref,
-            model,
-            outcome,
-        }
-    }
-
     #[must_use]
     pub fn provider_ref(&self) -> &str {
         &self.provider_ref
@@ -268,7 +289,9 @@ impl AccountedCallReport {
                         CallAccountingState::OutcomeUnknown
                     }
                     AttemptUsageOutcome::Invalid { .. } => CallAccountingState::Invalid,
-                    AttemptUsageOutcome::Missing => CallAccountingState::Missing,
+                    AttemptUsageOutcome::Missing | AttemptUsageOutcome::ChargeOnly(_) => {
+                        CallAccountingState::Missing
+                    }
                     AttemptUsageOutcome::Complete(_) => CallAccountingState::Complete,
                 };
                 match (state, next) {
@@ -1546,6 +1569,7 @@ mod tests {
         let cases = [
             (
                 Some(crate::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(3),
                     output_tokens: Some(2),
                     cached_input_tokens: None,
@@ -1555,6 +1579,7 @@ mod tests {
             ),
             (
                 Some(crate::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(0),
                     output_tokens: Some(0),
                     cached_input_tokens: Some(0),
@@ -1564,6 +1589,7 @@ mod tests {
             ),
             (
                 Some(crate::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: None,
                     output_tokens: Some(2),
                     cached_input_tokens: None,
@@ -1596,6 +1622,38 @@ mod tests {
                 "missing" => assert!(matches!(outcome, AttemptUsageOutcome::Missing)),
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_openrouter_reply_settles_its_charge_once() {
+        use crate::openrouter::OpenRouterModelProvider;
+        use zeroclaw_config::cost::{CostSource, UsageStatus};
+
+        let provider = OpenRouterModelProvider::builder("primary").build();
+        for charge in [Some(0.125), Some(0.0), None] {
+            let body = serde_json::json!({"choices": [], "usage": {"cost": charge}}).to_string();
+            let scope = AccountedChatScope::new();
+            let error = scope
+                .scope(accounted_chat_call(&provider, "fixture-model", async {
+                    OpenRouterModelProvider::decode_chat_response(&body)
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "No response from OpenRouter");
+            let (attempts, _, _) = scope.take().into_attempts_and_parts();
+            let [attempt]: [_; 1] = attempts.try_into().expect("one rejected leaf");
+            let (usage, evidence) = attempt.into_ledger_usage(None, false, |_, _, _| None);
+            assert_eq!(evidence.usage_status, UsageStatus::OutcomeUnknown);
+            assert!(!evidence.observed.input && !evidence.observed.output);
+            match charge {
+                Some(amount) => {
+                    assert_eq!(evidence.cost_source, CostSource::ProviderReported);
+                    assert_eq!(usage.cost_usd, amount);
+                }
+                None => assert_eq!(evidence.cost_source, CostSource::Unknown),
+            }
+            assert!(scope.take().attempts().is_empty());
         }
     }
 

@@ -710,6 +710,8 @@ impl Drop for Agent {
 
 #[derive(Debug)]
 pub struct StreamedTurnSuccess {
+    /// Identifier used by the agent for this turn and its post-turn work.
+    pub turn_id: String,
     pub response: String,
     pub new_messages: Vec<ConversationMessage>,
     /// Provider profile that served the final round.
@@ -5215,6 +5217,7 @@ impl Agent {
                 self.observer.record_event(&ObserverEvent::TurnComplete);
                 committed_response.push_str(&cached);
                 return Ok(StreamedTurnSuccess {
+                    turn_id,
                     response: committed_response,
                     new_messages: new_msgs,
                     provider_name: selected_route.provider_name.clone(),
@@ -5693,6 +5696,7 @@ impl Agent {
                         ),
                     };
                     return Ok(StreamedTurnSuccess {
+                        turn_id,
                         response: committed_response,
                         new_messages: new_msgs,
                         provider_name: final_provider,
@@ -9086,6 +9090,7 @@ mod tests {
                 "candidate-a".into(),
                 Box::new(RefusingCandidateProvider {
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: None,
@@ -9227,6 +9232,7 @@ mod tests {
                 RuntimeStreamPlan::EmptyWithUsage => futures_util::stream::iter(vec![
                     Ok(zeroclaw_providers::traits::StreamEvent::Usage(
                         zeroclaw_providers::traits::TokenUsage {
+                            reported_cost_usd: None,
                             input_tokens: Some(13),
                             output_tokens: Some(7),
                             cached_input_tokens: None,
@@ -13254,6 +13260,7 @@ mod tests {
                 text: Some("classified".into()),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
@@ -14026,6 +14033,7 @@ mod tests {
             Arc::new(build_model_provider_pricing(&config)),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(1_000_000),
             output_tokens: Some(1_000_000),
             cached_input_tokens: Some(0),
@@ -16465,6 +16473,7 @@ mod tests {
                     text: Some("provider answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -18602,6 +18611,7 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(estimated as u64 * 1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20107,6 +20117,7 @@ mod tests {
                     text: Some("cached answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20194,6 +20205,7 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20299,6 +20311,7 @@ mod tests {
                     text: Some("turn cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20401,6 +20414,7 @@ mod tests {
                     text: Some("streamed cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20756,6 +20770,7 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(100),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20931,6 +20946,7 @@ vision_model_provider = "custom.vision"
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(100),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,

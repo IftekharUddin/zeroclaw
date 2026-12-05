@@ -85,8 +85,8 @@ pub fn provider_pricing<'a>(
         return Some(slot);
     }
 
-    // Type-keyed maps are still used in the channels path; when the lookup
-    // arrives as `<type>.<alias>`, fall back to the bare provider family.
+    // Older callers can supply family-keyed maps. Resolve a configured
+    // `<type>.<alias>` against the family when no exact slot exists.
     if let Some((provider_type, _alias)) = model_provider_name.split_once('.')
         && let Some(slot) = pricing.get(provider_type)
     {
@@ -447,55 +447,63 @@ fn price_usage(
     Some((cost_usage, unpriced))
 }
 
-/// Settle the immutable physical-attempt report exactly once.  Only complete
-/// usage (or a valid lower-bound observation preserved after interruption) is
-/// billable; accepted context-window fill remains a property of the selected
-/// final leaf rather than the aggregate.
-pub(crate) struct BillableProviderAttempt<'a> {
-    pub index: usize,
-    pub attempt: &'a zeroclaw_providers::dispatch::AccountedAttempt,
-    pub usage: &'a zeroclaw_providers::traits::TokenUsage,
-}
-
-/// Pure, ordered projection for current BestEffort settlement and the future
-/// task-attributed persistence caller. Invalid and missing observations never
-/// appear in this view.
-pub(crate) fn billable_provider_attempts(
-    attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
-) -> impl Iterator<Item = BillableProviderAttempt<'_>> {
-    use zeroclaw_providers::dispatch::AttemptUsageOutcome;
-
-    attempts.iter().enumerate().filter_map(|(index, attempt)| {
-        let usage = match attempt.outcome() {
-            AttemptUsageOutcome::Complete(usage) => Some(usage),
-            AttemptUsageOutcome::OutcomeUnknown {
-                observed: Some(usage),
-            } => Some(usage),
-            AttemptUsageOutcome::Missing
-            | AttemptUsageOutcome::Invalid { .. }
-            | AttemptUsageOutcome::OutcomeUnknown { observed: None } => None,
-        };
-        usage.map(|usage| BillableProviderAttempt {
-            index,
-            attempt,
-            usage,
-        })
-    })
-}
-
+/// Consume exactly one report after the runtime has classified its response.
+/// The summaries project the same settled amounts to event sinks.
 pub(crate) fn settle_provider_attempts(
-    attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
+    attempts: Vec<zeroclaw_providers::dispatch::AccountedAttempt>,
     accepted_attempt: Option<usize>,
-) {
-    for event in billable_provider_attempts(attempts) {
-        let updates_context_window_fill = accepted_attempt == Some(event.index);
-        let _ = record_tool_loop_cost_usage_inner(
-            event.attempt.provider_ref(),
-            event.attempt.model(),
-            event.usage,
-            updates_context_window_fill,
-        );
-    }
+) -> Vec<super::turn::execution::SettledAttemptSummary> {
+    let ctx = TOOL_LOOP_COST_TRACKING_CONTEXT
+        .try_with(Clone::clone)
+        .ok()
+        .flatten();
+    let turn_id = zeroclaw_providers::dispatch::accounting_turn_id();
+    attempts
+        .into_iter()
+        .enumerate()
+        .map(|(index, attempt)| {
+            let accepted = Some(index) == accepted_attempt;
+            let id = attempt.id;
+            let (usage, evidence) = attempt.into_ledger_usage(
+                turn_id.clone(),
+                accepted,
+                |provider, model, observation| {
+                    let (mut usage, unpriced) = price_usage(provider, model, observation, None)?;
+                    usage.unpriced_tokens = unpriced.tokens;
+                    usage.pricing_available = unpriced.tokens == 0;
+                    if ctx.as_ref().is_some_and(|ctx| ctx.tracker.is_some()) && unpriced.tokens > 0
+                    {
+                        warn_once_missing_pricing(provider, model, &unpriced.dimensions);
+                    }
+                    Some(usage)
+                },
+            );
+            let summary = super::turn::execution::SettledAttemptSummary {
+                provider_ref: evidence.provider_ref.clone(),
+                model: usage.model.clone(),
+                input_tokens: evidence.observed.input.then_some(usage.input_tokens),
+                output_tokens: evidence.observed.output.then_some(usage.output_tokens),
+                cached_input_tokens: evidence
+                    .observed
+                    .cached_input
+                    .then_some(usage.cached_input_tokens),
+                cost_usd: (evidence.cost_source != zeroclaw_config::cost::CostSource::Unknown)
+                    .then_some(usage.cost_usd),
+                accepted,
+                estimated_input_tokens: None,
+            };
+            if let Some(ctx) = &ctx {
+                record_settled_usage(
+                    ctx,
+                    &summary.provider_ref,
+                    usage,
+                    accepted && evidence.observed.input,
+                    Some((id, evidence)),
+                );
+            }
+            summary
+        })
+        .collect()
 }
 
 fn record_tool_loop_cost_usage_inner(
@@ -520,8 +528,6 @@ fn record_tool_loop_cost_usage_inner_with_live(
     updates_context_window_fill: bool,
     live_override: Option<ModelRates>,
 ) -> Option<(u64, f64)> {
-    let input_tokens = usage.input_tokens.unwrap_or(0);
-    let output_tokens = usage.output_tokens.unwrap_or(0);
     let (mut cost_usage, unpriced) = price_usage(model_provider_name, model, usage, live_override)?;
     let ctx = TOOL_LOOP_COST_TRACKING_CONTEXT
         .try_with(Clone::clone)
@@ -535,36 +541,36 @@ fn record_tool_loop_cost_usage_inner_with_live(
         warn_once_missing_pricing(model_provider_name, model, &unpriced.dimensions);
     }
 
-    // Accumulate turn usage: prefer the caller-scoped TOOL_LOOP_TURN_USAGE
-    // task-local (ws.rs gateway path), fall back to the context's own
-    // turn_usage field (Agent::turn_streamed path, where the task-local is
-    // not set up).
-    let accumulated = TOOL_LOOP_TURN_USAGE.try_with(|turn_usage| {
-        if let Some(turn_usage) = turn_usage {
-            let mut usage = turn_usage.lock();
-            usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
-            usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
-            usage.cost_usd += cost_usage.cost_usd;
-            if updates_context_window_fill {
-                // Replace (not accumulate) last_input_tokens with the absolute
-                // accepted provider-reported prompt size — this is the accurate
-                // "context window fill" measure (see TurnUsage doc comment).
-                usage.last_input_tokens = input_tokens;
-            }
-            true
-        } else {
-            false
-        }
-    });
-    if !accumulated.unwrap_or(false) {
-        let mut turn_usage = ctx.turn_usage.lock();
-        turn_usage.input_tokens = turn_usage.input_tokens.saturating_add(input_tokens);
-        turn_usage.output_tokens = turn_usage.output_tokens.saturating_add(output_tokens);
-        turn_usage.cost_usd += cost_usage.cost_usd;
+    let result = (cost_usage.total_tokens, cost_usage.cost_usd);
+    record_settled_usage(
+        &ctx,
+        model_provider_name,
+        cost_usage,
+        updates_context_window_fill,
+        None,
+    );
+    Some(result)
+}
+
+fn record_settled_usage(
+    ctx: &ToolLoopCostTrackingContext,
+    model_provider_name: &str,
+    cost_usage: CostTokenUsage,
+    updates_context_window_fill: bool,
+    attempt: Option<(uuid::Uuid, zeroclaw_config::cost::AttemptEvidence)>,
+) {
+    let accumulator = TOOL_LOOP_TURN_USAGE
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Arc::clone(&ctx.turn_usage));
+    {
+        let mut usage = accumulator.lock();
+        usage.input_tokens = usage.input_tokens.saturating_add(cost_usage.input_tokens);
+        usage.output_tokens = usage.output_tokens.saturating_add(cost_usage.output_tokens);
+        usage.cost_usd += cost_usage.cost_usd;
         if updates_context_window_fill {
-            // Replace (not accumulate) last_input_tokens with the absolute
-            // accepted provider-reported prompt size.
-            turn_usage.last_input_tokens = input_tokens;
+            usage.last_input_tokens = cost_usage.input_tokens;
         }
     }
 
@@ -574,18 +580,25 @@ fn record_tool_loop_cost_usage_inner_with_live(
         .try_with(Clone::clone)
         .ok()
         .flatten();
-    if let Some(tracker) = &ctx.tracker
-        && let Err(error) = tracker.record_usage_attributed(
-            cost_usage.clone(),
+    let Some(tracker) = &ctx.tracker else { return };
+    let result = match attempt {
+        Some(attempt) => tracker.record_attempt_usage(
+            cost_usage,
             ctx.agent_alias.as_deref(),
             None,
             conversation_id,
-        )
-    {
-        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_category(::zeroclaw_log::EventCategory::Provider).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": model_provider_name, "model": model, "error": format!("{}", error)})), "Failed to record cost tracking usage: ");
+            attempt,
+        ),
+        None => tracker.record_usage_attributed(
+            cost_usage,
+            ctx.agent_alias.as_deref(),
+            None,
+            conversation_id,
+        ),
+    };
+    if let Err(error) = result {
+        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_category(::zeroclaw_log::EventCategory::Provider).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": model_provider_name, "error": format!("{}", error)})), "Failed to record cost tracking usage: ");
     }
-
-    Some((cost_usage.total_tokens, cost_usage.cost_usd))
 }
 
 /// Insert `(model_provider, model)` into `seen`. Returns `true` on first sighting,
@@ -789,6 +802,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(100),
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
@@ -886,7 +900,7 @@ mod tests {
                     })
                     .await;
                 let report = scope.take();
-                settle_provider_attempts(report.attempts(), None);
+                settle_provider_attempts(report.into_attempts_and_parts().0, None);
             })
             .await;
 
@@ -976,7 +990,7 @@ mod tests {
                     })
                     .await;
                 let report = scope.take();
-                settle_provider_attempts(report.attempts(), Some(1));
+                settle_provider_attempts(report.into_attempts_and_parts().0, Some(1));
             })
             .await;
 
@@ -1029,6 +1043,7 @@ mod tests {
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(1_000_000),
                     output_tokens: Some(0),
                     cached_input_tokens: None,
@@ -1075,6 +1090,7 @@ mod tests {
                 text: Some("fail".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(1_000_000),
                     output_tokens: Some(0),
                     cached_input_tokens: None,
@@ -1630,6 +1646,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -1675,6 +1692,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -1730,6 +1748,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -1776,6 +1795,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -1846,6 +1866,7 @@ mod tests {
             Arc::new(HashMap::from([("configured".to_string(), pricing)])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(1_200),
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
@@ -1889,6 +1910,7 @@ mod tests {
             Arc::new(HashMap::from([("configured".to_string(), configured)])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(1_200),
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
@@ -1940,6 +1962,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(100),
             output_tokens: Some(50),
             cached_input_tokens: Some(0),
@@ -2016,6 +2039,7 @@ mod tests {
         );
         let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(100),
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
@@ -2070,6 +2094,7 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(10_000_000),
             output_tokens: Some(0),
             cached_input_tokens: Some(0),
@@ -2120,6 +2145,7 @@ mod tests {
         );
         let turn_usage = Arc::new(Mutex::new(TurnUsage::default()));
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -2152,12 +2178,14 @@ mod tests {
     fn rejected_usage_accumulates_cost_without_replacing_context_window_fill() {
         let turn_usage = Arc::new(Mutex::new(TurnUsage::default()));
         let rejected = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(80),
             output_tokens: Some(5),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
         };
         let accepted = zeroclaw_providers::traits::TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(80),
             output_tokens: Some(7),
             cached_input_tokens: Some(0),

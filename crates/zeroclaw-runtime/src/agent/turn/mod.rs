@@ -1652,36 +1652,24 @@ impl<'a> TurnState<'a> {
     }
 }
 
-/// Emit `TurnEvent::Usage` for each billable attempt in `attempts` as a
-/// rejected (`accepted: false`) event, so the gateway's `usage_by_provider`
-/// breakdown includes all billable attempts (accepted + rejected). Callers
-/// pass the attempts settled for an iteration that will not reach an
-/// accepted response: each iteration's `attempts` vec is fresh from its own
-/// `call_provider`, so projecting here cannot double-emit.
+/// Project already-settled rejected leaves without a second pricing lookup.
 async fn emit_rejected_attempt_usage(
     event_tx: Option<&tokio::sync::mpsc::Sender<TurnEvent>>,
-    attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
+    attempts: &[execution::SettledAttemptSummary],
 ) {
     if let Some(tx) = event_tx {
-        for billable in crate::agent::cost::billable_provider_attempts(attempts) {
-            let cost_usd = crate::agent::cost::compute_cost_usd(
-                billable.attempt.provider_ref(),
-                billable.attempt.model(),
-                billable.usage,
-            );
+        for attempt in attempts {
             let _ = tx
                 .send(TurnEvent::Usage {
-                    input_tokens: billable.usage.input_tokens,
-                    cached_input_tokens: billable.usage.cached_input_tokens,
-                    output_tokens: billable.usage.output_tokens,
-                    cost_usd,
+                    input_tokens: attempt.input_tokens,
+                    cached_input_tokens: attempt.cached_input_tokens,
+                    output_tokens: attempt.output_tokens,
+                    cost_usd: attempt.cost_usd,
                     context_token_budget: None,
                     model_context_window: None,
-                    provider_ref: billable.attempt.provider_ref().to_string(),
-                    model: billable.attempt.model().to_string(),
+                    provider_ref: attempt.provider_ref.clone(),
+                    model: attempt.model.clone(),
                     accepted: false,
-                    // Rejected billing telemetry never feeds the context
-                    // meter, so it carries no display estimate.
                     estimated_input_tokens: None,
                 })
                 .await;
@@ -1725,6 +1713,19 @@ pub fn run_tool_call_loop(
 }
 
 async fn run_tool_call_loop_impl<'a>(
+    p: ToolLoop<'a>,
+    initial_ingress: Option<InitialIngressSubject<'a>>,
+    seed_reported_usage: Option<ReportedRequestUsage>,
+    repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+) -> Result<String> {
+    zeroclaw_providers::dispatch::scope_accounting_turn(
+        p.turn_id,
+        run_tool_call_loop_scoped(p, initial_ingress, seed_reported_usage, repetition_guard),
+    )
+    .await
+}
+
+async fn run_tool_call_loop_scoped<'a>(
     mut p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
@@ -3091,12 +3092,12 @@ async fn run_tool_call_loop_impl<'a>(
                 )
             }
             Err(e) => {
-                crate::agent::cost::settle_provider_attempts(&attempts, None);
+                let settled = crate::agent::cost::settle_provider_attempts(attempts, None);
                 // This iteration's attempts never reach an accepted response
                 // (recovery continues with a fresh attempt vec, otherwise the
                 // turn fails) — project them now so the gateway ledger stays
                 // complete.
-                emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
+                emit_rejected_attempt_usage(ctx.event_tx, &settled).await;
                 record_llm_failure(&ctx, provider_request_model, llm_started_at, iteration, &e);
                 let recovered = try_recover_context_overflow(
                     injected_memory_preamble,
@@ -3165,11 +3166,11 @@ async fn run_tool_call_loop_impl<'a>(
         // Any parser or stream-protocol guard finding rejects the transport
         // candidate, including a response that also carries native tool calls.
         if parse_issue_detected {
-            crate::agent::cost::settle_provider_attempts(&attempts, None);
+            let settled = crate::agent::cost::settle_provider_attempts(attempts, None);
             // Same contract as the error branch: this iteration's attempts
             // are settled but never accepted — project them before retrying
             // with a fresh vec or returning the fallback.
-            emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
+            emit_rejected_attempt_usage(ctx.event_tx, &settled).await;
             malformed_tool_protocol_retries += 1;
             ::zeroclaw_log::record!(
                 WARN,
@@ -3259,19 +3260,10 @@ async fn run_tool_call_loop_impl<'a>(
             return Ok(accumulated_display_text);
         }
 
-        // Earlier physical leaves are rejected routing/retry work. The final
-        // accepted response remains settled by `record_accepted_chat_response`
-        // so only it updates context-window telemetry.
-        crate::agent::cost::settle_provider_attempts(
-            &attempts[..attempts.len().saturating_sub(1)],
-            None,
-        );
-        // Emit TurnEvent::Usage for each billable rejected attempt so the
-        // gateway's usage_by_provider breakdown includes all billable attempts
-        // (accepted + rejected). This makes the breakdown the single source of
-        // truth that the done-frame cost_usd can be derived from.
-        emit_rejected_attempt_usage(ctx.event_tx, &attempts[..attempts.len().saturating_sub(1)])
-            .await;
+        let accepted_index = attempts.len().checked_sub(1);
+        let mut settled = crate::agent::cost::settle_provider_attempts(attempts, accepted_index);
+        let accepted = settled.pop();
+        emit_rejected_attempt_usage(ctx.event_tx, &settled).await;
         record_accepted_chat_response(
             &ctx,
             &served_provider,
@@ -3284,6 +3276,7 @@ async fn run_tool_call_loop_impl<'a>(
             llm_started_at,
             iteration,
             accepted_route.as_ref(),
+            accepted.as_ref().and_then(|attempt| attempt.cost_usd),
         )
         .await;
 
@@ -7065,6 +7058,7 @@ mod active_route_context_tests {
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: Some(TokenUsage {
+                reported_cost_usd: None,
                 input_tokens: Some(6_000),
                 output_tokens: Some(100),
                 cached_input_tokens: None,
@@ -7101,6 +7095,7 @@ mod active_route_context_tests {
             &history,
             Instant::now(),
             0,
+            None,
             None,
         )
         .await;

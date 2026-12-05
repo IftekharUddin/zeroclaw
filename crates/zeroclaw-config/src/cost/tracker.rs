@@ -1,5 +1,6 @@
 use super::types::{
-    AgentCostStats, BudgetCheck, CostRecord, CostSummary, ModelStats, TokenUsage, UsagePeriod,
+    AgentCostStats, AttemptEvidence, BudgetCheck, CostRecord, CostSummary, ModelStats, TokenUsage,
+    UsagePeriod,
 };
 use crate::schema::CostConfig;
 use anyhow::{Context, Result};
@@ -597,6 +598,27 @@ impl CostTracker {
             agent_alias,
             task_id,
             conversation_id,
+            None,
+            true,
+            File::sync_all,
+        )
+    }
+
+    /// Append one physical attempt with its serving identity and evidence.
+    pub fn record_attempt_usage(
+        &self,
+        usage: TokenUsage,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        conversation_id: Option<String>,
+        attempt: (uuid::Uuid, AttemptEvidence),
+    ) -> Result<()> {
+        self.record_usage_with_owned_task_attribution_inner_with_sync(
+            usage,
+            agent_alias,
+            task_id,
+            conversation_id,
+            Some(attempt),
             true,
             File::sync_all,
         )
@@ -623,17 +645,20 @@ impl CostTracker {
             agent_alias,
             task_id,
             None,
+            None,
             honor_enabled,
             File::sync_all,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_usage_with_owned_task_attribution_inner_with_sync(
         &self,
         usage: TokenUsage,
         agent_alias: Option<&str>,
         task_id: Option<String>,
         conversation_id: Option<String>,
+        attempt: Option<(uuid::Uuid, AttemptEvidence)>,
         honor_enabled: bool,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
@@ -663,9 +688,19 @@ impl CostTracker {
         // Kept past the session-totals move below: the ancestor
         // accumulator loop compares it against each ancestor's alias.
         let recorded_alias = effective_alias.clone();
-        let record =
-            CostRecord::with_attribution(&self.session_id, effective_alias.clone(), task_id, usage)
-                .with_conversation_id(conversation_id);
+        let (id, attempt) = match attempt {
+            Some((id, evidence)) => (id, Some(evidence)),
+            None => (uuid::Uuid::new_v4(), None),
+        };
+        let record = CostRecord {
+            id: id.to_string(),
+            attempt,
+            session_id: self.session_id.clone(),
+            agent_alias: effective_alias.clone(),
+            task_id,
+            conversation_id,
+            usage,
+        };
         // The UTC day this record belongs to. The ledger's rebuild folds
         // the row into this day's aggregates and no other day's, so the
         // descendant accumulator keys on the same day and the two agree
@@ -1065,7 +1100,7 @@ fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
         entry.unpriced_tokens = entry
             .unpriced_tokens
             .saturating_add(record.usage.unpriced_tokens);
-    } else if !record.usage.pricing_available {
+    } else if record.attempt.is_none() && !record.usage.pricing_available {
         // Compatibility with rows written by the first provenance format,
         // which had only a record-level boolean. Rows older than that omit the
         // boolean too and deserialize as priced by the existing default.
@@ -1760,6 +1795,7 @@ mod tests {
                 usage,
                 None,
                 Some("task-a".to_string()),
+                None,
                 None,
                 true,
                 fail_sync,

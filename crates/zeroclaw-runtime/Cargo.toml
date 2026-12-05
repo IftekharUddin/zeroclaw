@@ -151,6 +151,7 @@ sandbox-bubblewrap = []
 test-util = []
 
 [dev-dependencies]
+zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
 prost = { version = "0.14", default-features = false, features = ["derive"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

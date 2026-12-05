@@ -1558,6 +1558,7 @@ mod tests {
             ]),
         )]));
         let usage = TokenUsage {
+            reported_cost_usd: None,
             input_tokens: Some(1_000),
             cached_input_tokens: None,
             cache_creation_input_tokens: None,

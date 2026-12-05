@@ -2026,14 +2026,17 @@ async fn process_chat_message(
                 turn_usage.clone(),
                 zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                     cost_tracking_context.clone(),
-                    agent
-                        .turn_streamed_with_steering_state(
-                            &content_owned,
-                            event_tx,
-                            Some(cancel_token.as_ref().clone()),
-                            Some(&mut steering_rx),
-                        )
-                        .instrument(span),
+                    zeroclaw_providers::dispatch::scope_accounting_turn(
+                        &turn_id,
+                        agent
+                            .turn_streamed_with_steering_state(
+                                &content_owned,
+                                event_tx,
+                                Some(cancel_token.as_ref().clone()),
+                                Some(&mut steering_rx),
+                            )
+                            .instrument(span),
+                    ),
                 ),
             ),
         )
@@ -2459,6 +2462,10 @@ async fn process_chat_message(
                     let user_msg = content.to_string();
                     let assistant_resp = outcome.response.clone();
                     let live_config = state.config.clone();
+                    // A spawned task does not inherit the chat's task locals.
+                    let consolidation_turn = turn_id.clone();
+                    let consolidation_session = session_key.to_owned();
+                    let consolidation_cost = cost_tracking_context.clone();
                     zeroclaw_spawn::spawn!(async move {
                         let config = live_config.read().clone();
                         let Some((model_provider, model, temperature)) =
@@ -2474,16 +2481,29 @@ async fn process_chat_message(
                             );
                             return;
                         };
-                        if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
-                            model_provider.as_ref(),
-                            &model,
+                        let access = zeroclaw_runtime::agent::loop_::ResolvedModelAccess {
+                            model_provider: model_provider.as_ref(),
+                            provider_name: &live_provider_ref,
+                            model: &model,
+                            dispatch_model: &model,
                             temperature,
-                            mem.as_ref(),
-                            &memory_config,
-                            &user_msg,
-                            &assistant_resp,
-                        )
-                        .await
+                        };
+                        let consolidation =
+                            zeroclaw_channels::orchestrator::consolidation::consolidate_chat_turn(
+                                &access,
+                                mem.as_ref(),
+                                &memory_config,
+                                &user_msg,
+                                &assistant_resp,
+                            );
+                        if let Err(e) =
+                            zeroclaw_channels::orchestrator::consolidation::scope_chat_cost(
+                                consolidation_session,
+                                &consolidation_turn,
+                                consolidation_cost,
+                                consolidation,
+                            )
+                            .await
                         {
                             ::zeroclaw_log::record!(
                                 DEBUG,
@@ -7172,6 +7192,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             output_tokens: 100,
             cached_input_tokens: 0,
             cost_usd: 0.02,
+            has_known_cost: true,
         }];
         let meta = DoneFrameMeta {
             full_response: "ok",

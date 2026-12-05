@@ -1560,6 +1560,7 @@ mod streaming_fallback_tests {
                 text: Some("fallback response".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(20),
                     output_tokens: Some(7),
                     cached_input_tokens: None,
@@ -1585,6 +1586,7 @@ mod streaming_fallback_tests {
             Box::pin(
                 futures_util::stream::iter(vec![
                     Ok(StreamEvent::Usage(TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(10),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -1681,6 +1683,7 @@ mod streaming_fallback_tests {
                     text: None,
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(10),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -1738,6 +1741,7 @@ mod streaming_fallback_tests {
                     requested_model: model.to_string(),
                     category: Some("private-safety-category".to_string()),
                     usage: Some(Box::new(TokenUsage {
+                        reported_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: Some(1),
@@ -1773,6 +1777,7 @@ mod streaming_fallback_tests {
                 text: Some("rescued".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(11),
                     output_tokens: Some(4),
                     cached_input_tokens: None,
@@ -3771,6 +3776,7 @@ mod streaming_fallback_tests {
                 text: Some("synthesized ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(3),
                     output_tokens: Some(2),
                     cached_input_tokens: None,
@@ -3861,6 +3867,7 @@ mod streaming_fallback_tests {
             Box::pin(futures_util::stream::iter(vec![
                 Ok(StreamEvent::ThinkingDelta("working".into())),
                 Ok(StreamEvent::Usage(TokenUsage {
+                    reported_cost_usd: None,
                     input_tokens: Some(1),
                     output_tokens: Some(1),
                     cached_input_tokens: None,
