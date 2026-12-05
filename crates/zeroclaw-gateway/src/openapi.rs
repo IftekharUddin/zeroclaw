@@ -109,6 +109,7 @@ pub fn build_spec() -> serde_json::Value {
             "TriggerSourceRegistry": schema_value::<zeroclaw_runtime::sop::TriggerSourceRegistry>(),
             "SlashOptionKindsResult": schema_value::<crate::api_skills::SlashOptionKindsResult>(),
             "StatusResponse": response_schema_value::<StatusResponse>(),
+            "RequestHistoryPage": response_schema_value::<zeroclaw_config::cost::history::RequestHistoryPage>(),
             "OpenRouterCreditsResponse": schema_value::<crate::api::OpenRouterCreditsResponse>(),
             "InstalledPluginPackage": schema_value::<crate::api_plugins::InstalledPluginPackage>(),
             "AvailablePluginPackage": schema_value::<crate::api_plugins::AvailablePluginPackage>(),
@@ -238,6 +239,26 @@ pub fn build_spec() -> serde_json::Value {
                         "description": "Current gateway status.",
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StatusResponse" } } }
                     }
+                }
+            }
+        },
+        "/api/sessions/{id}/usage/requests": {
+            "get": {
+                "tags": ["sessions"],
+                "summary": "Read recorded model requests for one authorized conversation",
+                "description": "Newest ledger entries first. Pass the opaque cursor back unchanged for older requests. Paired operators and dashboard administrators can read persisted chats. Scoped accounts can read a chat while it is open under their sign-in.",
+                "parameters": [
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": zeroclaw_config::cost::history::MAX_PAGE_SIZE, "default": zeroclaw_config::cost::history::DEFAULT_PAGE_SIZE } },
+                    { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "A page of recorded attempts and its continuation", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestHistoryPage" } } } },
+                    "400": { "description": "Invalid limit or cursor" },
+                    "401": { "description": "Valid pairing or dashboard authentication required" },
+                    "403": { "description": "Session read permission required" },
+                    "404": { "description": "Conversation not available to this caller" },
+                    "409": { "description": "Ledger snapshot changed; start a fresh request" }
                 }
             }
         },
@@ -725,6 +746,65 @@ mod tests {
         assert!(paths.get("/api/plugins").is_some());
         #[cfg(feature = "a2a")]
         assert!(paths.get("/a2a/{alias}").is_some());
+    }
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn request_history_spec_exports_nullable_response_fields_and_cost_status() {
+        let spec = build_spec();
+        let route = &spec["paths"]["/api/sessions/{id}/usage/requests"]["get"];
+        assert_eq!(
+            route["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/RequestHistoryPage"
+        );
+        let schemas = &spec["components"]["schemas"];
+        assert_eq!(
+            schemas["RequestHistoryPage"]["properties"]["requests"]["items"]["$ref"],
+            "#/components/schemas/RequestHistoryItem"
+        );
+        let item = &schemas["RequestHistoryItem"];
+        assert_eq!(
+            item["properties"]["cost_status"]["$ref"],
+            "#/components/schemas/RequestCostStatus"
+        );
+        assert_eq!(
+            schemas["RequestCostStatus"]["enum"],
+            serde_json::json!([
+                "provider_reported",
+                "estimated",
+                "partial",
+                "unknown",
+                "legacy"
+            ])
+        );
+        for field in [
+            "turn_id",
+            "call_id",
+            "attempt_index",
+            "accepted",
+            "provider_ref",
+            "model",
+            "input_tokens",
+            "output_tokens",
+            "cost_usd",
+        ] {
+            assert!(
+                item["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == field),
+                "{field}"
+            );
+            assert!(
+                item["properties"][field]["type"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "null"),
+                "{field}"
+            );
+        }
     }
 
     #[cfg(feature = "schema-export")]

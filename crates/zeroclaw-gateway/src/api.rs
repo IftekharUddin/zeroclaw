@@ -2069,7 +2069,7 @@ pub async fn handle_api_sessions_list(
 /// 3. the canonical sanitized gateway key
 /// 4. namespace fallback: keep a `gw_`-prefixed id as-is; otherwise use the
 ///    canonical sanitized gateway key
-fn resolve_gateway_session_key(id: &str, exists: impl Fn(&str) -> bool) -> String {
+pub(crate) fn resolve_gateway_session_key(id: &str, exists: impl Fn(&str) -> bool) -> String {
     if exists(id) {
         return id.to_string();
     }

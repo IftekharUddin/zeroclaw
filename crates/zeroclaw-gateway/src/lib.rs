@@ -2777,6 +2777,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
         )
         .route("/api/sessions/{id}", delete(dashboard_core::session_delete).put(dashboard_core::session_rename))
+        .merge(dashboard_core::usage::routes())
         .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
         .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
         .route("/api/agents/available", get(dashboard_core::agents_available))

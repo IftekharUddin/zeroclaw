@@ -27,6 +27,8 @@
 //! Callers without a dashboard session, and every request when this gateway
 //! does not run inside the daemon, are served exactly as before.
 
+pub(crate) mod usage;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2478,6 +2480,7 @@ mod tests {
                 .merge(crate::api_oidc::routes())
                 .route("/api/sessions", get(sessions_list))
                 .route("/api/sessions/{id}/messages", get(session_messages))
+                .merge(usage::routes())
                 .route(
                     "/api/sessions/{id}",
                     axum::routing::delete(session_delete).put(session_rename),
@@ -5801,6 +5804,8 @@ mod tests {
     }
 
     // ── S review round 1 (astra) ─────────────────────────────────────────
+
+    mod request_history;
 
     /// A caller for `session`, as the chat route builds one.
     fn core_caller_for(fixture: &Fixture, session: &Arc<SessionAuth>) -> CoreCaller {

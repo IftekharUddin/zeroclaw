@@ -1019,8 +1019,12 @@ impl CostTracker {
     }
 }
 
+pub(super) fn ledger_path(workspace_dir: &Path) -> PathBuf {
+    workspace_dir.join("state").join("costs.jsonl")
+}
+
 fn resolve_storage_path(workspace_dir: &Path) -> Result<PathBuf> {
-    let storage_path = workspace_dir.join("state").join("costs.jsonl");
+    let storage_path = ledger_path(workspace_dir);
     let legacy_path = workspace_dir.join(".zeroclaw").join("costs.db");
 
     if !storage_path.exists() && legacy_path.exists() {

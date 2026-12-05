@@ -23,6 +23,57 @@ Local-bound by default. Over-the-network access requires TLS termination at
 the gateway or in front of it; the per-property and PATCH endpoints are not
 safe to expose unauthenticated regardless of TLS posture.
 
+## Conversation request history
+
+`GET /api/sessions/{id}/usage/requests` returns the model requests recorded for
+one chat. Use the ID from the session list, or its full `session_key` for a
+persisted session. A paired bearer or dashboard administrator can read a
+persisted chat. A scoped dashboard account needs its current session-read and
+agent grants and can read a chat while it is open under that sign-in.
+
+The default page contains up to 50 requests. Set `limit` to 1–200. Entries
+appear in reverse ledger append order, including when timestamps tie or a
+provider finishes late. Pass `next_cursor` as the URL-encoded `cursor` query
+parameter to continue that chat's snapshot. A null cursor marks the last page.
+Omit the cursor to see newer entries. Invalid or cross-chat cursors return
+HTTP 400. Restart pagination after a gateway process restart (400) or a
+replaced or truncated ledger (409).
+
+```json
+{
+  "requests": [
+    {
+      "id": "record-2",
+      "recorded_at": "2026-01-01T12:00:01Z",
+      "turn_id": "turn-1",
+      "call_id": "call-1",
+      "attempt_index": 1,
+      "accepted": true,
+      "provider_ref": "provider-b",
+      "model": "test-model",
+      "input_tokens": null,
+      "output_tokens": null,
+      "cost_usd": 0.015,
+      "cost_status": "provider_reported"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Group requests by `turn_id` to show the model calls triggered by one chat turn.
+Retries of a logical call share its `call_id`. The first physical attempt has
+index 0. A follow-up call after tool output has a new call ID within that turn.
+`accepted` records whether the runtime accepted an attempt's result.
+
+Token counts and the USD charge are independently nullable. A measured zero
+is `0`. The cost status is `provider_reported`, `estimated`, `partial` (a
+known subtotal), or `unknown`. Older rows attributed to this chat use
+`legacy`, retain the recorded counts and any positive charge, and have null
+attempt identity. Rows without a conversation ID are omitted. The endpoint
+reads the existing ledger even when recording is disabled. A chat with no
+readable matching records has an empty `requests` array.
+
 ## Generic webhook request timeout
 
 `POST /webhook` without SSE streaming waits for the agent's final JSON answer.
