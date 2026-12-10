@@ -165,6 +165,9 @@ assert_selection "root build script" full '[]' '' "$paths_file"
 printf '%s\n' 'crates/zeroclaw-i18n/locales/en/cli.ftl' > "$paths_file"
 assert_selection "i18n package locale resource" scoped '["zeroclaw","zeroclaw-i18n","zeroclaw-runtime","zeroclaw-security","zeroclaw-service"]' '' "$paths_file" false
 
+printf '%s\n' 'crates/zeroclaw-security/src/security/ingress.rs' > "$paths_file"
+assert_selection "security package source" scoped '["zeroclaw","zeroclaw-runtime","zeroclaw-security"]' '' "$paths_file" true
+
 printf '%s\n' 'locales/en/cli.ftl' > "$paths_file"
 assert_selection "root package locale resource" full '[]' '' "$paths_file"
 
@@ -186,6 +189,7 @@ assert_selection "dynamically consumed plugin fixture" full '[]' 'Dynamically co
 for plugin_path in \
     'crates/zeroclaw-plugins/src/lib.rs' \
     'crates/zeroclaw-runtime/src/lib.rs' \
+    'crates/zeroclaw-security/src/lib.rs' \
     'crates/zeroclaw-config/src/lib.rs' \
     'tests/plugin_channel_runtime_e2e.rs' \
     'Cargo.toml' \

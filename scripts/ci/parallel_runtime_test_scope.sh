@@ -11,7 +11,8 @@ while IFS= read -r path; do
         scripts/ci/parallel_runtime_test_*.sh)
             scope=all
             ;;
-        crates/zeroclaw-runtime/*)
+        crates/zeroclaw-runtime/*|\
+        crates/zeroclaw-security/*)
             scope=all
             ;;
         crates/zeroclaw-channels/*)

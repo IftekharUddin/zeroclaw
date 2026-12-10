@@ -10,6 +10,8 @@
 # the operator-facing plugin config surface that zeroclaw-plugins compiles
 # against, so a change there can break this job while nothing under
 # crates/zeroclaw-plugins moves.
+# Security policy and approval now live in zeroclaw-security, which the runtime
+# plugin admission regressions compile through zeroclaw-runtime.
 # The root-package channel e2e targets are listed individually because they are
 # the pieces of this job's coverage that live outside a crate directory: they
 # drive zeroclaw-runtime, which zeroclaw-plugins cannot depend on without
@@ -41,6 +43,7 @@ while IFS= read -r path; do
     case "$path" in
         crates/zeroclaw-plugins/*|\
         crates/zeroclaw-runtime/*|\
+        crates/zeroclaw-security/*|\
         crates/zeroclaw-config/*|\
         tests/channel_websocket_e2e.rs|\
         tests/plugin_channel_runtime_e2e.rs|\

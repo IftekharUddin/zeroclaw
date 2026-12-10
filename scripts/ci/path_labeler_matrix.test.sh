@@ -56,6 +56,7 @@ const positives = [
   ['hardware', 'crates/zeroclaw-api/src/peripherals_traits.rs'],
   ['hardware', 'firmware/esp32-ui/src/main.rs'],
   ['tool:web', 'crates/zeroclaw-tools/src/web_search_tool/parallel.rs'],
+  ['security', 'crates/zeroclaw-security/src/approval/mod.rs'],
 ];
 const negatives = [
   ['cli', 'src/memory/mod.rs'],

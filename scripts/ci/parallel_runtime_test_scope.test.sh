@@ -46,6 +46,8 @@ expect_skip() {
 
 expect_run "runtime source" "all" \
     "crates/zeroclaw-runtime/src/agent/loop_.rs"
+expect_run "security source" "all" \
+    "crates/zeroclaw-security/src/security/ingress.rs"
 expect_run "channel source" "channels" \
     "crates/zeroclaw-channels/src/orchestrator/mod.rs"
 expect_run "workspace manifest" "all" "Cargo.toml"
