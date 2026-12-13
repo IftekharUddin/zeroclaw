@@ -6855,14 +6855,14 @@ mod tests {
             "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
         ] {
             assert_eq!(
-                scalar_validation_status_key(PropKind::Float, text),
+                scalar_validation_status_key(PropKind::Float, text, false),
                 Some("zc-config-status-invalid-float"),
                 "{text}"
             );
         }
         for text in ["-0.0", "5e-324", "1.7976931348623157e308", "5"] {
             assert_eq!(
-                scalar_validation_status_key(PropKind::Float, text),
+                scalar_validation_status_key(PropKind::Float, text, false),
                 None,
                 "{text}"
             );
