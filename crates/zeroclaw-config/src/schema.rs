@@ -24694,6 +24694,7 @@ impl Config {
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
+        self.collect_computer_use_approval_warnings(&mut warnings);
         self.collect_removed_tool_warnings(&mut warnings);
         self.collect_dead_delegate_grant_warnings(&mut warnings);
         warnings.extend(validate_memory_semantics(&self.memory));
@@ -24887,6 +24888,57 @@ impl Config {
                      `tools-compat` bundle), or disable the section."
                 ),
                 "web_search.enabled".to_string(),
+            ));
+        }
+    }
+
+    /// One warning per risk profile that enables `computer_use` while its
+    /// `always_ask` lists neither the tool nor `"*"`.
+    ///
+    /// `always_ask` is the only list that outranks Full autonomy,
+    /// `auto_approve`, and a session-level "Always" grant, so without the
+    /// entry a click or keystroke can run with no per-call prompt. Entries are
+    /// trimmed the way the approval manager trims them. A read-only profile is
+    /// skipped: the tool refuses every input action there, and `always_ask`
+    /// has no effect on it. A build without the tool is skipped as well: it
+    /// cannot send input, and `collect_compiled_out_tool_warnings` already
+    /// reports the section as having no effect.
+    fn collect_computer_use_approval_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        if !crate::opt_in_tools::OptInTool::ComputerUse.compiled() {
+            return;
+        }
+        // The name the approval manager matches, i.e. the registered tool name.
+        let tool = "computer_use";
+        let mut aliases: Vec<&String> = self
+            .risk_profiles
+            .iter()
+            .filter(|(_, profile)| {
+                profile.computer_use.enabled
+                    && profile.level != AutonomyLevel::ReadOnly
+                    && !profile
+                        .always_ask
+                        .iter()
+                        .map(|entry| entry.trim())
+                        .any(|entry| entry == "*" || entry == tool)
+            })
+            .map(|(alias, _)| alias)
+            .collect();
+        aliases.sort();
+        for alias in aliases {
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                crate::validation_warnings::COMPUTER_USE_NOT_ALWAYS_ASK,
+                format!(
+                    "[risk_profiles.{alias}.computer_use] is enabled, but \
+                     risk_profiles.{alias}.always_ask does not list \"{tool}\", so desktop \
+                     clicks and keystrokes can run without a per-call approval prompt: Full \
+                     autonomy approves them outright, and an auto_approve entry or one \
+                     \"Always\" answer covers every later call. Add \"{tool}\" to \
+                     risk_profiles.{alias}.always_ask to be asked before each call."
+                ),
+                format!("risk_profiles.{alias}.always_ask"),
             ));
         }
     }
@@ -42470,6 +42522,89 @@ runtime_profile = "default"
                 "{field}: a compiled-in tool is not reported as compiled out"
             );
         }
+    }
+
+    /// Enabling `computer_use` on a profile that can act, without listing the
+    /// tool in that profile's `always_ask`, is reported once per profile. An
+    /// exact entry or the wildcard silences it, a read-only profile cannot
+    /// send input at all, and a profile that leaves the tool off says nothing.
+    /// A build without the tool reports the section as compiled out instead.
+    #[test]
+    async fn computer_use_enabled_without_always_ask_is_reported_per_profile() {
+        use crate::opt_in_tools::OptInTool;
+
+        let unprompted = |config: &Config| -> Vec<crate::validation_warnings::ValidationWarning> {
+            warnings_with_code(
+                config,
+                crate::validation_warnings::COMPUTER_USE_NOT_ALWAYS_ASK,
+            )
+        };
+        let profile = |level: AutonomyLevel, enabled: bool, always_ask: &[&str]| {
+            let mut profile = RiskProfileConfig {
+                level,
+                always_ask: always_ask
+                    .iter()
+                    .map(|entry| (*entry).to_string())
+                    .collect(),
+                ..RiskProfileConfig::default()
+            };
+            profile.computer_use.enabled = enabled;
+            profile
+        };
+
+        let mut config = Config::default();
+        assert!(
+            unprompted(&config).is_empty(),
+            "the default config leaves computer_use off"
+        );
+
+        config.risk_profiles = HashMap::from([
+            ("full".to_string(), profile(AutonomyLevel::Full, true, &[])),
+            (
+                "supervised".to_string(),
+                profile(AutonomyLevel::Supervised, true, &["shell"]),
+            ),
+            (
+                "asks".to_string(),
+                profile(AutonomyLevel::Full, true, &["shell", " computer_use "]),
+            ),
+            (
+                "asks_everything".to_string(),
+                profile(AutonomyLevel::Full, true, &["*"]),
+            ),
+            (
+                "observer".to_string(),
+                profile(AutonomyLevel::ReadOnly, true, &[]),
+            ),
+            ("off".to_string(), profile(AutonomyLevel::Full, false, &[])),
+        ]);
+
+        let warnings = unprompted(&config);
+        let paths: Vec<&str> = warnings
+            .iter()
+            .map(|warning| warning.path.as_str())
+            .collect();
+        if !OptInTool::ComputerUse.compiled() {
+            assert!(
+                paths.is_empty(),
+                "a build without the tool cannot send input: {paths:?}"
+            );
+            return;
+        }
+        assert_eq!(
+            paths,
+            [
+                "risk_profiles.full.always_ask",
+                "risk_profiles.supervised.always_ask",
+            ],
+            "one warning per acting profile that enables the tool without asking"
+        );
+        let message = &warnings[0].message;
+        assert!(
+            message.contains("[risk_profiles.full.computer_use] is enabled")
+                && message.contains("Add \"computer_use\" to risk_profiles.full.always_ask"),
+            "the message names the section and the list to edit: {message}"
+        );
     }
 
     #[test]

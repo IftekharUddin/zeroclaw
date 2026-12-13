@@ -37,6 +37,10 @@ pub const SECURITY_AUDIT_DISABLED_DROPS_CERTIFICATE_RECORD: &str =
 /// are not checked; see [`crate::opt_in_tools`].
 pub const TOOL_COMPILED_OUT: &str = "tool_compiled_out";
 
+/// Stable code for a risk profile that enables `computer_use` without listing
+/// it in `always_ask`, so desktop input can run without a per-call prompt.
+pub const COMPUTER_USE_NOT_ALWAYS_ASK: &str = "computer_use_not_always_ask";
+
 /// Stable code for an enabled section of a tool that has been removed from
 /// ZeroClaw. `Config::validate()` refuses the same condition as an error; this
 /// is the non-fatal copy for surfaces that read only the warning list, such as
@@ -116,6 +120,14 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 /// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
 ///   compiled without the tool's `tool-*` feature, so the section has no
 ///   effect and its settings are not validated.
+/// - `computer_use_not_always_ask`: `[risk_profiles.<alias>.computer_use]` is
+///   enabled on a profile that can act, but the profile's `always_ask` lists
+///   neither `computer_use` nor `"*"`. Desktop input can then run without a
+///   per-call approval prompt: Full autonomy approves it outright, and an
+///   `auto_approve` entry or one session-level "Always" answer covers every
+///   later call. The tool stays registered; the warning makes unattended
+///   desktop control a visible choice. Not reported by a build without the
+///   tool, which reports `tool_compiled_out` for the section instead.
 /// - `tool_removed`: a `[<tool>]` section is enabled for a tool ZeroClaw no
 ///   longer ships (currently `[gemini_cli]`). `Config::validate()` refuses
 ///   this condition; the warning carries the same removal notice and
