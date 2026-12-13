@@ -34775,19 +34775,39 @@ model = "pinned"
         use wiremock::matchers::{body_partial_json, method, path_regex};
         use wiremock::{Mock, ResponseTemplate};
 
+        /// Answers only once the test releases it, or has dropped the sender,
+        /// so the test decides when the turn sees its error.
+        struct HeldResponse {
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            template: ResponseTemplate,
+        }
+
+        impl wiremock::Respond for HeldResponse {
+            fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+                // Either outcome releases the response: a signal, or a closed
+                // channel once the signal was consumed or the test ended.
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv();
+                self.template.clone()
+            }
+        }
+
         let fixture = ModelSelectionWireFixture::new(Vec::new()).await;
+        let (release_auth_error, held_auth_error) = std::sync::mpsc::channel();
         Mock::given(method("POST"))
             .and(path_regex(r"/v1/chat/completions$"))
             .and(body_partial_json(
                 serde_json::json!({"model": "other-model"}),
             ))
-            .respond_with(
-                ResponseTemplate::new(401)
-                    .set_delay(Duration::from_millis(300))
-                    .set_body_json(serde_json::json!({
-                        "error": {"message": "invalid api key", "type": "invalid_request_error"}
-                    })),
-            )
+            .respond_with(HeldResponse {
+                release: std::sync::Mutex::new(held_auth_error),
+                template: ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                    "error": {"message": "invalid api key", "type": "invalid_request_error"}
+                })),
+            })
             .with_priority(1)
             .mount(&fixture.server)
             .await;
@@ -34836,6 +34856,11 @@ model = "pinned"
             .unwrap_or_else(|e| e.into_inner())
             .selected
             .put(override_key.clone(), Arc::clone(&replacement));
+        // The replacement is installed; only now does the turn get its error.
+        release_auth_error
+            .send(())
+            .expect("the endpoint still holds the auth error");
+        drop(release_auth_error);
         turn.await.expect("turn completes");
 
         let cached = fixture
