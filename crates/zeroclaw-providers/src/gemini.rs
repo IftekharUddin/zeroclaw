@@ -1392,6 +1392,13 @@ impl GeminiModelProvider {
         }
 
         if let Some(level) = effort {
+            if is_budget_model {
+                return Some(ThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_level: None,
+                    thinking_budget: Some(Self::thinking_level_to_budget(level)),
+                });
+            }
             return Some(ThinkingConfig {
                 include_thoughts: Some(true),
                 thinking_level: Some(level.to_string()),
@@ -1416,6 +1423,17 @@ impl GeminiModelProvider {
             "low" => "low",
             "high" | "xhigh" | "max" => "high",
             _ => "medium",
+        }
+    }
+
+    /// Gemini 2.5 models reject `thinkingLevel` and take `thinkingBudget`.
+    /// Takes a level from `normalize_thinking_level` and returns the budget
+    /// Google documents for the matching reasoning effort on the 2.5 series.
+    fn thinking_level_to_budget(level: &str) -> u32 {
+        match level {
+            "minimal" | "low" => 1_024,
+            "high" => 24_576,
+            _ => 8_192,
         }
     }
 
@@ -4055,5 +4073,92 @@ pub(crate) mod tests {
         assert_eq!(usage.input_tokens, Some(200));
         assert_eq!(usage.output_tokens, Some(50));
         assert_eq!(usage.cached_input_tokens, Some(150));
+    }
+
+    #[test]
+    fn configured_reasoning_effort_maps_to_model_specific_thinking_field() {
+        let provider = |effort: &str| {
+            GeminiModelProvider::builder("default")
+                .api_key(Some("test-key"))
+                .reasoning_effort(Some(effort.into()))
+                .build()
+        };
+
+        for (effort, budget) in [
+            ("minimal", 1_024),
+            ("low", 1_024),
+            ("medium", 8_192),
+            ("high", 24_576),
+            ("max", 24_576),
+        ] {
+            for model in [
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+            ] {
+                let config = provider(effort)
+                    .resolve_thinking_for_generate_content(model, None)
+                    .expect("configured effort should produce a thinking config");
+                assert_eq!(config.thinking_level, None, "{model} with {effort}");
+                assert_eq!(
+                    config.thinking_budget,
+                    Some(budget),
+                    "{model} with {effort}"
+                );
+            }
+        }
+
+        let config = provider("high")
+            .resolve_thinking_for_generate_content("gemini-3-pro-preview", None)
+            .expect("configured effort should produce a thinking config");
+        assert_eq!(config.thinking_level.as_deref(), Some("high"));
+        assert_eq!(config.thinking_budget, None);
+    }
+
+    #[tokio::test]
+    async fn generate_content_sends_thinking_budget_for_configured_effort_on_gemini_2_5() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-flash-lite:generateContent"))
+            .and(header("x-goog-api-key", "test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "ok" }] }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("test-key"))
+            .reasoning_effort(Some("high".into()))
+            .build();
+
+        // No per-request thinking params: only the configured effort applies.
+        let messages = vec![ChatMessage::user("hello")];
+        let req = ProviderChatRequest::new(&messages);
+        provider
+            .chat(req, "gemini-2.5-flash-lite", Some(0.5))
+            .await
+            .expect("generateContent with configured effort should succeed");
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("JSON request body");
+        let thinking = body["generationConfig"]["thinkingConfig"]
+            .as_object()
+            .expect("thinkingConfig should be serialized");
+        assert!(
+            !thinking.contains_key("thinkingLevel"),
+            "Gemini 2.5 rejects thinkingLevel: {thinking:?}"
+        );
+        assert_eq!(thinking["thinkingBudget"], 24_576);
+        assert_eq!(thinking["includeThoughts"], true);
     }
 }
