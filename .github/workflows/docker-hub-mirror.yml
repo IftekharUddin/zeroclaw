@@ -45,6 +45,23 @@ on:
         type: boolean
         default: false
 
+# Every run that copies shares one group, whatever release it names and
+# whether Docker Publish called it or it was dispatched. The script reads a
+# floating tag's digest from GHCR and writes that digest to Docker Hub later in
+# the same run. Two overlapping runs could otherwise let the one for an older
+# release write its saved digest last and move `latest` back. In one group a
+# run reads GHCR only after the run ahead of it has finished, so the run for
+# the newest release writes the floating tags last, and an older release's run
+# that starts after it finds them pointing elsewhere and leaves them alone.
+# A running copy is never cancelled. GitHub keeps one pending entry per group,
+# so a third run arriving replaces the queued one, which then shows as
+# cancelled and has to be dispatched again. A dry run writes nothing and gets a
+# group of its own, so it neither waits behind a copy nor takes that pending
+# slot.
+concurrency:
+  group: ${{ inputs.push && 'docker-hub-mirror' || format('docker-hub-mirror-plan-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 

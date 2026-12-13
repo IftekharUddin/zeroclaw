@@ -287,6 +287,23 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
         mirror.contains("permissions:\n  contents: read\n\njobs:"),
         "Docker Hub copy needs read access to the repository only"
     );
+    // The script reads a floating tag's digest from GHCR and writes it to
+    // Docker Hub later in the same run, so two overlapping copies could let an
+    // older release's run write `latest` last. One group for every copying
+    // run, whatever its release and however it started, makes each run read
+    // GHCR only after the one ahead of it has finished. The whole block is
+    // compared, so a group keyed on the release ref fails here. A dry run
+    // writes nothing and must not wait behind a copy or take its queue slot.
+    let concurrency = mirror
+        .split_once("\nconcurrency:\n")
+        .and_then(|(_, rest)| rest.split_once("\n\npermissions:\n"))
+        .map(|(block, _)| block)
+        .expect("Docker Hub copy must declare workflow-level concurrency before its permissions");
+    assert_eq!(
+        concurrency,
+        "  group: ${{ inputs.push && 'docker-hub-mirror' || format('docker-hub-mirror-plan-{0}', github.run_id) }}\n  cancel-in-progress: false",
+        "every copying Docker Hub run must share one non-cancelling group across releases; only dry runs get their own"
+    );
     let dispatch = mirror
         .split_once("\n  workflow_dispatch:\n")
         .expect("Docker Hub copy must be dispatchable")

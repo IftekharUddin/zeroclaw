@@ -195,11 +195,13 @@ Every run that pushes ends with the `docker-hub` job, which calls Docker Hub Mir
 
 ### Docker Hub Mirror (`docker-hub-mirror.yml`)
 
-Copies a published release's images from GHCR to Docker Hub: `ghcr.io/zeroclaw-labs/zeroclaw` to `docker.io/zeroclawlabs/zeroclaw`, and `ghcr.io/zeroclaw-labs/zeroclaw-zerorelay` to `docker.io/zeroclawlabs/zeroclaw-zerorelay`. GHCR stays the source: nothing is built here. `scripts/ci/mirror_release_to_dockerhub.sh` copies each image by digest with `cosign copy`, so Docker Hub serves the same manifests with the same cosign signatures, already scanned on GHCR.
+Copies a published release's images from GHCR to Docker Hub: `ghcr.io/zeroclaw-labs/zeroclaw` to `docker.io/zeroclawlabs/zeroclaw`, and `ghcr.io/zeroclaw-labs/zeroclaw-zerorelay` to `docker.io/zeroclawlabs/zeroclaw-zerorelay`. GHCR stays the source: nothing is built here. `scripts/ci/mirror_release_to_dockerhub.sh` copies each image by digest with `cosign copy`, so Docker Hub serves the same manifests with the same cosign signatures. The copy does not wait for Docker Publish's Trivy scans of those images. The scans are report-only, and one can still be running when the copy starts.
 
 The script copies the release's pinned tags (`vX.Y.Z`, `vX.Y.Z-debian`, `<stem>-vX.Y.Z`), and a floating tag (`latest`, `debian`, `<stem>`) only when GHCR's copy of it already points at one of those images. Docker Hub's floating tags therefore follow GHCR's, and copying an older release again cannot move them back. `scripts/ci/mirror_release_to_dockerhub.test.sh` covers that selection offline.
 
 Docker Publish calls it from its `docker-hub` job after the image jobs finish, including when one matrix leg failed, and only for a `v*` release ref. To copy a release again, for example after a Docker Hub outage, dispatch it with the release tag: it prints the plan unless `push` is set.
+
+Every run that copies shares the `docker-hub-mirror` concurrency group, whatever release it names and whether Docker Publish called it or it was dispatched, so only one reads GHCR's tags and writes Docker Hub at a time. Without that, a run for an older release that overlapped a newer one could write the floating-tag digest it had read earlier and move Docker Hub's `latest` back. A running copy is never cancelled, but GitHub may supersede an earlier queued copy in the group when another arrives; that run shows as cancelled and needs dispatching again. A dry run writes nothing and uses a separate group.
 
 The token lives in the `docker-hub` environment as `DOCKERHUB_TOKEN`. GitHub resolves an environment secret in a reusable workflow only when each caller passes it on by name, so `release-stable-manual.yml` passes that one secret to Docker Publish, which passes it to the mirror. Without the token, a copy is skipped with a warning annotation and the run stays green.
 
