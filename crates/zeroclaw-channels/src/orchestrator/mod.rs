@@ -5105,6 +5105,21 @@ async fn get_or_create_provider(
         );
     }
 
+    // A reload can replace the configuration while this provider is built and
+    // warmed. No later turn looks its key up, and caching it could push a
+    // current provider out of the bounded cache, so the turn that built it
+    // keeps it uncached. The generation is read under the lock a reload holds
+    // while it clears the cache, taken in the same order as there.
+    let runtime_override = ctx
+        .runtime_defaults_override
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let current_generation = runtime_override
+        .as_ref()
+        .map_or(0, |runtime_override| runtime_override.generation);
+    if cache_key.generation != current_generation {
+        return Ok(model_provider);
+    }
     Ok(ctx
         .provider_cache
         .lock()
@@ -35072,6 +35087,66 @@ uri = "{base_uri}/nomodel/v1"
             None,
         );
         assert!(!switched.model_follows_profile);
+    }
+
+    #[tokio::test]
+    async fn channel_provider_built_for_a_replaced_generation_is_not_cached() {
+        let fixture = ModelSelectionWireFixture::new(Vec::new()).await;
+        let before_reload = runtime_defaults_snapshot(&fixture.ctx);
+        let zeroclaw_dir = tempfile::TempDir::new().unwrap();
+        let base_uri = fixture.server.uri();
+        let fixture = reload_wire_fixture_with_profiles(
+            fixture,
+            &zeroclaw_dir,
+            &format!(
+                r#"
+[providers.models.custom.caller]
+uri = "{base_uri}/caller/v1"
+model = "caller-model"
+"#
+            ),
+        );
+        maybe_apply_runtime_config_update(&fixture.ctx)
+            .await
+            .expect("the reload applies");
+        let after_reload = runtime_defaults_snapshot(&fixture.ctx);
+        assert_eq!((before_reload.generation, after_reload.generation), (0, 1));
+
+        // A turn that took its snapshot before the reload finishes its build
+        // after it.
+        get_or_create_provider(
+            &fixture.ctx,
+            "custom.caller",
+            None,
+            "selected-model",
+            &before_reload,
+        )
+        .await
+        .expect("the turn still gets the provider it built");
+        assert!(
+            fixture.selected_keys().is_empty(),
+            "a provider built for the replaced generation is not cached"
+        );
+
+        get_or_create_provider(
+            &fixture.ctx,
+            "custom.caller",
+            None,
+            "selected-model",
+            &after_reload,
+        )
+        .await
+        .expect("the current generation builds its provider");
+        assert_eq!(
+            fixture.selected_keys(),
+            [ProviderCacheKey::new(
+                &after_reload.config,
+                "custom.caller",
+                None,
+                "selected-model",
+                1,
+            )]
+        );
     }
 
     #[tokio::test]
