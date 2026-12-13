@@ -348,6 +348,28 @@ struct ChannelRouteSelection {
     /// Route-specific API key override. When set, this credential is passed
     /// directly to the requested provider instead of the alias entry's key.
     api_key: Option<String>,
+    /// True when the sender chose the profile with `/models` instead of naming
+    /// a model. This field records that choice; the model itself stays in the
+    /// profile's configuration and is read from there by
+    /// [`ChannelRouteSelection::resolved`], so `model` is then only the id to
+    /// carry over while the profile configures none. An explicit `/model`, a
+    /// route and a model-issued switch name their model and set this false.
+    model_follows_profile: bool,
+}
+
+impl ChannelRouteSelection {
+    /// This selection as a turn built from `config` reads it. A profile chosen
+    /// with `/models` requests the model that profile configures in `config`,
+    /// so a reload that changes the profile's model reaches the next turn, and
+    /// keeps the stored id only while the profile configures none.
+    fn resolved(mut self, config: &zeroclaw_config::schema::Config) -> Self {
+        if self.model_follows_profile
+            && let Some(model) = configured_profile_model(config, &self.model_provider)
+        {
+            self.model = model.to_string();
+        }
+        self
+    }
 }
 
 fn configured_provider_allowed_for_turn(
@@ -3215,6 +3237,7 @@ fn default_route_selection_from_snapshot(
         model: defaults.model,
         automatic: true,
         api_key: None,
+        model_follows_profile: false,
     }
 }
 
@@ -3259,8 +3282,9 @@ fn get_route_selection_with_scope(
 ) -> (ChannelRouteSelection, bool) {
     // Precedence (most specific wins): user > agent scope override,
     // then the per-sender route override, then the config default.
+    let config = defaults_snapshot.config.as_ref();
     if let Some(route) = scope_override_lookup(ctx, msg) {
-        return (route, true);
+        return (route.resolved(config), true);
     }
     (
         ctx.route_overrides
@@ -3268,6 +3292,7 @@ fn get_route_selection_with_scope(
             .unwrap_or_else(|e| e.into_inner())
             .get(sender_key)
             .cloned()
+            .map(|route| route.resolved(config))
             .unwrap_or_else(|| default_route_selection_from_snapshot(defaults_snapshot)),
         false,
     )
@@ -3297,6 +3322,8 @@ fn apply_model_ref(
     model: &str,
 ) {
     sel.automatic = false;
+    // The sender named a model, so it no longer follows the profile's own.
+    sel.model_follows_profile = false;
     if let Some(route) = model_routes
         .iter()
         .find(|r| r.model.eq_ignore_ascii_case(model) || r.hint.eq_ignore_ascii_case(model))
@@ -3338,6 +3365,8 @@ fn apply_model_issued_route_switch(
     route.model_provider = model_provider;
     route.model = model;
     route.api_key = api_key;
+    // The switch names its model, so it no longer follows the profile's own.
+    route.model_follows_profile = false;
 }
 
 fn shadow_note(
@@ -5404,8 +5433,10 @@ fn build_scope_override_summary(
     msg: &zeroclaw_api::channel::ChannelMessage,
     defaults_snapshot: &ChannelRuntimeDefaultsSnapshot,
 ) -> String {
-    let fmt_sel =
-        |sel: &ChannelRouteSelection| format!("`{}` / `{}`", sel.model_provider, sel.model);
+    let fmt_sel = |sel: &ChannelRouteSelection| {
+        let sel = sel.clone().resolved(defaults_snapshot.config.as_ref());
+        format!("`{}` / `{}`", sel.model_provider, sel.model)
+    };
     let (user, agent) = {
         let overrides = ctx
             .scope_overrides
@@ -5553,6 +5584,8 @@ async fn handle_runtime_command_for_delivery(
                 ModelsCommandResolution::Resolved(provider_ref) => {
                     // The profile's own model, when it has one, is what its
                     // turns request; otherwise the selected model carries over.
+                    // The stored selection follows the profile, so each later
+                    // turn reads that model from the configuration it runs on.
                     let model =
                         configured_profile_model(defaults_snapshot.config.as_ref(), &provider_ref)
                             .map_or_else(|| current.model.clone(), ToString::to_string);
@@ -5573,6 +5606,7 @@ async fn handle_runtime_command_for_delivery(
                                 model,
                                 automatic: false,
                                 api_key: None,
+                                model_follows_profile: true,
                             };
                             set_route_selection(
                                 ctx,
@@ -9837,6 +9871,7 @@ async fn process_channel_message_body(
                 model: selection.route.model.clone(),
                 automatic: true,
                 api_key: selection.route.api_key.clone(),
+                model_follows_profile: false,
             };
             zeroclaw_runtime::agent::eval::log_effort_route_selection(
                 &selection,
@@ -9857,6 +9892,7 @@ async fn process_channel_message_body(
             model: matched_route.model.clone(),
             automatic: true,
             api_key: matched_route.api_key.clone(),
+            model_follows_profile: false,
         };
     }
 
@@ -32660,6 +32696,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     model: "route-model".to_string(),
                     automatic: false,
                     api_key: None,
+                    model_follows_profile: false,
                 },
             );
 
@@ -33566,6 +33603,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 model: "route-model".to_string(),
                 automatic: false,
                 api_key: None,
+                model_follows_profile: false,
             },
         );
 
@@ -34871,6 +34909,169 @@ model = "other-model"
                 1,
             )]
         );
+    }
+
+    /// `fixture` reading its configuration from a `config.toml` that the next
+    /// message reloads: `custom.caller` stays the agent's profile and
+    /// `profiles` holds the `[providers.models.custom.*]` tables.
+    fn reload_wire_fixture_with_profiles(
+        fixture: ModelSelectionWireFixture,
+        zeroclaw_dir: &tempfile::TempDir,
+        profiles: &str,
+    ) -> ModelSelectionWireFixture {
+        std::fs::write(
+            zeroclaw_dir.path().join("config.toml"),
+            format!(
+                r#"
+schema_version = 4
+
+[agents."test-agent"]
+model_provider = "custom.caller"
+{profiles}"#
+            ),
+        )
+        .unwrap();
+        let mut provider_runtime_options = fixture.ctx.provider_runtime_options.clone();
+        provider_runtime_options.zeroclaw_dir = Some(zeroclaw_dir.path().to_path_buf());
+        let ctx = Arc::new(ChannelRuntimeContext {
+            provider_runtime_options,
+            ..(*fixture.ctx).clone()
+        });
+        ModelSelectionWireFixture { ctx, ..fixture }
+    }
+
+    #[tokio::test]
+    async fn channel_models_selection_follows_the_profile_model_across_a_reload() {
+        let fixture = ModelSelectionWireFixture::new(Vec::new()).await;
+        fixture.send("alice", "/models custom.other").await;
+        fixture.send("alice", "hello").await;
+
+        let zeroclaw_dir = tempfile::TempDir::new().unwrap();
+        let base_uri = fixture.server.uri();
+        let fixture = reload_wire_fixture_with_profiles(
+            fixture,
+            &zeroclaw_dir,
+            &format!(
+                r#"
+[providers.models.custom.caller]
+uri = "{base_uri}/caller/v1"
+model = "caller-model"
+
+[providers.models.custom.other]
+uri = "{base_uri}/other/v1"
+model = "reloaded-other-model"
+"#
+            ),
+        );
+        fixture.send("alice", "hello").await;
+        fixture.send("alice", "/model").await;
+
+        let reply = fixture.last_reply().await;
+        assert!(
+            reply.contains(&zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                "channel-runtime-current-model-status",
+                &[
+                    ("provider", "custom.other"),
+                    ("model", "reloaded-other-model"),
+                ],
+            )),
+            "the reply must name the model the profile configures now: {reply}"
+        );
+        assert!(
+            !reply.contains("`other-model`"),
+            "no line of the reply keeps the model the profile configured before: {reply}"
+        );
+        assert_eq!(
+            fixture.calls().await,
+            [
+                WireCall::per_turn("other", "other-model", None),
+                WireCall::per_turn("other", "reloaded-other-model", None),
+            ]
+            .concat()
+        );
+        assert_eq!(runtime_defaults_snapshot(&fixture.ctx).generation, 1);
+        assert!(
+            fixture.selected_keys().is_empty(),
+            "the reloaded profile's own build serves the selection; the model \
+             it configured before is not pinned"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_reload_keeps_a_carried_over_model_and_a_literal_model() {
+        let fixture = ModelSelectionWireFixture::new(Vec::new()).await;
+        fixture.send("alice", "/models custom.nomodel").await;
+        fixture.send("bob", "/models custom.other").await;
+        fixture.send("bob", "/model third-model").await;
+
+        let zeroclaw_dir = tempfile::TempDir::new().unwrap();
+        let base_uri = fixture.server.uri();
+        let fixture = reload_wire_fixture_with_profiles(
+            fixture,
+            &zeroclaw_dir,
+            &format!(
+                r#"
+[providers.models.custom.caller]
+uri = "{base_uri}/caller/v1"
+model = "reloaded-model"
+
+[providers.models.custom.other]
+uri = "{base_uri}/other/v1"
+model = "reloaded-other-model"
+
+[providers.models.custom.nomodel]
+uri = "{base_uri}/nomodel/v1"
+"#
+            ),
+        );
+        fixture.send("alice", "hello").await;
+        fixture.send("bob", "hello").await;
+
+        // A profile that still configures no model keeps the id carried over
+        // when it was selected, and a model named with `/model` after a
+        // `/models` selection stays the sender's choice.
+        assert_eq!(
+            fixture.calls().await,
+            [
+                WireCall::per_turn("nomodel", "caller-model", None),
+                WireCall::per_turn("other", "third-model", None),
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn naming_a_model_stops_a_selection_following_its_profile() {
+        let followed = ChannelRouteSelection {
+            model_provider: "custom.other".into(),
+            model: "other-model".into(),
+            automatic: false,
+            api_key: None,
+            model_follows_profile: true,
+        };
+        let routes = [zeroclaw_config::schema::ModelRouteConfig {
+            hint: "fast".into(),
+            model_provider: "custom.other".into(),
+            model: "fast-model".into(),
+            api_key: None,
+        }];
+
+        let mut literal = followed.clone();
+        apply_model_ref(&mut literal, &routes, "third-model");
+        assert!(!literal.model_follows_profile);
+
+        let mut routed = followed.clone();
+        apply_model_ref(&mut routed, &routes, "fast");
+        assert!(!routed.model_follows_profile);
+
+        let mut switched = followed;
+        apply_model_issued_route_switch(
+            &mut switched,
+            "custom.other".into(),
+            "switched-model".into(),
+            None,
+        );
+        assert!(!switched.model_follows_profile);
     }
 
     #[tokio::test]
@@ -44536,6 +44737,7 @@ model = "other-model"
             model: m.into(),
             automatic: false,
             api_key: None,
+            model_follows_profile: false,
         };
 
         // Nothing set → config default (whatever the snapshot resolves to).
@@ -44622,6 +44824,7 @@ model = "other-model"
                 model: "large-model".to_string(),
                 automatic: true,
                 api_key: None,
+                model_follows_profile: false,
             },
             0,
         );
@@ -44633,6 +44836,7 @@ model = "other-model"
                 model: "small-model".to_string(),
                 automatic: true,
                 api_key: None,
+                model_follows_profile: false,
             },
             0,
         );
@@ -44668,6 +44872,7 @@ model = "other-model"
                 model: "other".into(),
                 automatic: false,
                 api_key: None,
+                model_follows_profile: false,
             },
             &snapshot,
         );
@@ -44762,6 +44967,7 @@ model = "other-model"
                 model: "claude-sonnet".into(),
                 automatic: false,
                 api_key: None,
+                model_follows_profile: false,
             },
             &snapshot,
         );
@@ -46666,6 +46872,7 @@ model = "other-model"
                 model: "claude-sonnet-4-5".into(),
                 automatic: false,
                 api_key: None,
+                model_follows_profile: false,
             },
         );
         let channel_impl = Arc::new(ModelPickerRecordingChannel::default());
@@ -47390,6 +47597,7 @@ model = "other-model"
             model: "claude-sonnet-4-5".into(),
             automatic: false,
             api_key: None,
+            model_follows_profile: false,
         };
         set_route_selection(ctx.as_ref(), &sender_key, manual.clone(), &snapshot);
 
@@ -47732,6 +47940,7 @@ model = "other-model"
                 model: "original-session-model".into(),
                 automatic: false,
                 api_key: None,
+                model_follows_profile: false,
             },
         );
         let response_channel = Arc::new(ModelPickerRecordingChannel::default());
