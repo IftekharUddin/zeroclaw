@@ -641,7 +641,7 @@ impl Tool for ComputerUseTool {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_TEXT_CHARS,
-                    "description": "Text to type into the focused application."
+                    "description": "Text to type into the focused application. The tool result reports only a character count, but this argument itself is kept in conversation history, shown to clients observing the session, and written to debug tool-call logs, so do not pass passwords or other secrets."
                 },
                 "key": {
                     "type": "string",

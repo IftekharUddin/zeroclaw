@@ -11675,7 +11675,11 @@ impl Default for OpenCodeCliConfig {
 
 // ── Computer Use ───────────────────────────────────────────────
 
-/// Native desktop computer-use tool configuration (`[risk_profiles.<alias>.computer_use]`).
+/// Experimental native desktop computer-use tool configuration
+/// (`[risk_profiles.<alias>.computer_use]`).
+///
+/// Experimental: the tool, these keys, and the platform backend carry no
+/// stability guarantee and may change or be removed in any release.
 ///
 /// Defaults closed (`enabled = false`) and restricts capture/input to the
 /// primary display unless `allow_secondary_displays = true` is set.
@@ -11683,7 +11687,8 @@ impl Default for OpenCodeCliConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "computer_use"]
 pub struct ComputerUseToolConfig {
-    /// Enable the `computer_use` tool (default: false)
+    /// Enable the experimental `computer_use` tool (default: false). Experimental:
+    /// no stability guarantee; it may change or be removed in any release.
     #[serde(default)]
     pub enabled: bool,
     /// Allow targeting secondary displays (`display > 0`) (default: false)
@@ -15867,7 +15872,9 @@ pub struct RiskProfileConfig {
     /// Set this to pin a digest or a specific tag so the sandbox stops
     /// tracking whatever the default tag moves to.
     pub sandbox_image: Option<String>,
-    /// Native desktop computer-use tool policy (`[risk_profiles.<alias>.computer_use]`).
+    /// Experimental native desktop computer-use tool policy
+    /// (`[risk_profiles.<alias>.computer_use]`). No stability guarantee: the
+    /// tool and these keys may change or be removed in any release.
     ///
     /// Defaults closed (`enabled = false`, `allow_secondary_displays = false`)
     /// so desktop GUI capture and synthetic input are granted only to profiles
