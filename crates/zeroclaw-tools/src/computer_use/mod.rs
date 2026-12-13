@@ -41,12 +41,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolExecutionContext, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::ComputerUseToolConfig;
 
+use crate::helpers::filesystem_boundary::{
+    FilesystemBoundaryError, create_dir_path_nofollow, open_absolute_dir_nofollow,
+    write_file_atomic,
+};
 use crate::i18n::{get_required_tool_string, get_required_tool_string_with_args};
 
 /// The name the model calls this tool by.
@@ -139,7 +142,9 @@ pub struct ComputerUseTool {
     /// directory or the session's `security.workspace_dir`.
     agent_workspace_dir: PathBuf,
     backend: Arc<dyn ComputerUseBackend>,
-    /// Monotonic sequence so two screenshots in the same second never collide.
+    /// Per-tool sequence that orders this tool's captures within one second.
+    /// Uniqueness across tool instances comes from the random suffix added in
+    /// `save_screenshot`, because every instance starts this counter at zero.
     screenshot_seq: AtomicU64,
     description: String,
 }
@@ -248,42 +253,29 @@ impl ComputerUseTool {
         })
     }
 
-    /// Write `png` into the agent workspace under a collision-free name.
+    /// Write `png` into the agent workspace under a name no other capture shares.
     ///
-    /// The bytes go to a sibling temporary file first and are renamed into
-    /// place, so a reader never observes a half-written PNG. Any failure
-    /// removes the temporary file rather than leaving debris behind.
+    /// The final name carries a random suffix as well as the per-tool sequence:
+    /// every registry builds its own tool, so two sessions of one agent both
+    /// start the sequence at 1 and can capture in the same second. Publication
+    /// itself is delegated to [`persist_screenshot`], which binds it to the
+    /// agent workspace by directory handle.
     async fn save_screenshot(&self, png: &[u8]) -> Result<PathBuf, String> {
-        let dir = self.agent_workspace_dir.join(SCREENSHOT_SUBDIR);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-
         let seq = self.screenshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
-        let file_name = format!("{SCREENSHOT_PREFIX}_{stamp}_{seq:04}.png");
-        let final_path = dir.join(&file_name);
-        let temp_path = dir.join(format!(
-            "{file_name}.{}.{}.tmp",
-            std::process::id(),
+        let file_name = format!(
+            "{SCREENSHOT_PREFIX}_{stamp}_{seq:04}_{}.png",
             uuid::Uuid::new_v4().simple(),
-        ));
+        );
+        let workspace = self.agent_workspace_dir.clone();
+        let png = png.to_vec();
 
-        if let Err(error) = write_new_file(&temp_path, png).await {
-            remove_if_present(&temp_path).await;
-            return Err(format!("cannot write {}: {error}", temp_path.display()));
-        }
-        if let Err(error) = tokio::fs::rename(&temp_path, &final_path).await {
-            remove_if_present(&temp_path).await;
-            return Err(format!(
-                "cannot move {} into place: {error}",
-                temp_path.display()
-            ));
-        }
-
-        Ok(tokio::fs::canonicalize(&final_path)
+        match tokio::task::spawn_blocking(move || persist_screenshot(&workspace, &file_name, &png))
             .await
-            .unwrap_or(final_path))
+        {
+            Ok(result) => result,
+            Err(error) => Err(format!("screenshot writer did not finish: {error}")),
+        }
     }
 
     /// Map a validated screenshot pixel onto the display's global logical point.
@@ -945,20 +937,52 @@ fn required_seconds(args: &Value) -> Result<f64, ToolResult> {
     }
 }
 
-/// Create `path` exclusively and flush its bytes to disk.
-async fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await
+/// Publish `png` as `<workspace>/computer_use/<file_name>` and return its
+/// canonical path.
+///
+/// The workspace root is resolved once, then every later step goes through a
+/// directory handle opened without following symlinks. A `computer_use` entry
+/// that is a symlink, or anything other than a directory, is refused before a
+/// byte is written, so a capture cannot be redirected outside the agent
+/// workspace. The bytes are staged in an owner-only (`0600` on Unix) sibling
+/// file inside that same handle and renamed into place, so a reader never
+/// observes a half-written PNG and the published file keeps the owner-only
+/// mode.
+fn persist_screenshot(workspace: &Path, file_name: &str, png: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(workspace)
+        .map_err(|error| format!("cannot create {}: {error}", workspace.display()))?;
+    let root = std::fs::canonicalize(workspace)
+        .map_err(|error| format!("cannot resolve {}: {error}", workspace.display()))?;
+    let dir = root.join(SCREENSHOT_SUBDIR);
+
+    let root_handle = open_absolute_dir_nofollow(&root)
+        .map_err(|error| format!("cannot open {}: {error}", root.display()))?;
+    let dir_handle =
+        create_dir_path_nofollow(&root_handle, Path::new(SCREENSHOT_SUBDIR)).map_err(|error| {
+            format!(
+                "cannot use {}: {}",
+                dir.display(),
+                filesystem_boundary_detail(&error)
+            )
+        })?;
+
+    let final_path = dir.join(file_name);
+    write_file_atomic(&dir_handle, Path::new(file_name), png).map_err(|error| {
+        format!(
+            "cannot write {}: {}",
+            final_path.display(),
+            filesystem_boundary_detail(&error)
+        )
+    })?;
+    Ok(final_path)
 }
 
-/// Remove `path` if it exists, ignoring the outcome.
-async fn remove_if_present(path: &Path) {
-    let _ = tokio::fs::remove_file(path).await;
+/// Render a boundary failure, using its localized template when it has one.
+fn filesystem_boundary_detail(error: &FilesystemBoundaryError) -> String {
+    match error.localization() {
+        Some((key, path)) => get_required_tool_string_with_args(key, &[("path", &path)]),
+        None => error.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -1516,6 +1540,145 @@ mod tests {
             attachments[0].target,
             canonical.to_string_lossy().to_string()
         );
+    }
+
+    /// A `computer_use/` entry that is a symlink must not redirect a capture
+    /// out of the agent workspace: the write is refused and nothing lands at
+    /// the link's target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screenshot_refuses_a_symlinked_capture_directory() {
+        let agent_workspace = TempDir::new().expect("agent workspace");
+        let security_workspace = TempDir::new().expect("security workspace");
+        let outside = TempDir::new().expect("directory outside the workspace");
+        std::os::unix::fs::symlink(
+            outside.path(),
+            agent_workspace.path().join(SCREENSHOT_SUBDIR),
+        )
+        .expect("symlink created");
+        let (tool, backend) = happy_tool(security_workspace.path(), agent_workspace.path());
+
+        let result = tool
+            .execute(json!({"action": "screenshot"}))
+            .await
+            .expect("screenshot runs");
+
+        assert_eq!(backend.capture_calls(), 1, "the capture itself ran");
+        assert!(!result.success, "a symlinked capture directory is refused");
+        let error = result.error.unwrap_or_default();
+        let refusal = get_required_tool_string_with_args(
+            "tool-filesystem-boundary-error-symlink",
+            &[("path", SCREENSHOT_SUBDIR)],
+        );
+        assert!(error.contains(&refusal), "unexpected error: {error}");
+        assert!(
+            result.output.attachments().is_empty(),
+            "a refused capture declares no attachment"
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path())
+                .expect("outside directory readable")
+                .count(),
+            0,
+            "nothing may be written through the symlink"
+        );
+    }
+
+    /// A desktop capture is readable by its owner only, whatever the umask.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screenshot_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let agent_workspace = TempDir::new().expect("agent workspace");
+        let security_workspace = TempDir::new().expect("security workspace");
+        let (tool, _backend) = happy_tool(security_workspace.path(), agent_workspace.path());
+
+        let result = tool
+            .execute(json!({"action": "screenshot"}))
+            .await
+            .expect("screenshot runs");
+        assert!(result.success, "screenshot failed: {:?}", result.error);
+
+        let data = result.output.data().expect("structured output");
+        let path = data["path"].as_str().expect("path is a string");
+        let mode = std::fs::metadata(path)
+            .expect("screenshot exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "screenshot mode is {:o}", mode & 0o777);
+
+        let names: Vec<String> = std::fs::read_dir(agent_workspace.path().join(SCREENSHOT_SUBDIR))
+            .expect("screenshot dir exists")
+            .map(|entry| {
+                entry
+                    .expect("entry readable")
+                    .file_name()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names.len(), 1, "no staging file is left behind: {names:?}");
+    }
+
+    /// Every registry builds its own tool, so two sessions of one agent each
+    /// start the sequence at 1. Captures taken in the same second must still
+    /// keep separate files, or an earlier attachment would resolve to the
+    /// other session's screenshot.
+    #[tokio::test]
+    async fn two_tools_sharing_a_workspace_keep_distinct_screenshots() {
+        let agent_workspace = TempDir::new().expect("agent workspace");
+        let security_workspace = TempDir::new().expect("security workspace");
+        // Landscape and portrait displays, so each capture is recognisable.
+        let landscape = Arc::new(MockBackend::new(vec![primary()], synthetic_png(400, 300)));
+        let portrait = Arc::new(MockBackend::new(
+            vec![display(0, 0.0, 0.0, 300.0, 400.0)],
+            synthetic_png(300, 400),
+        ));
+
+        let mut landscape_paths = Vec::new();
+        let mut portrait_paths = Vec::new();
+        // Several rounds, each with two fresh tools, so at least one pair
+        // shares a wall-clock second however the scheduler behaves.
+        for _ in 0..4 {
+            let first = tool_with(
+                full_security(security_workspace.path()),
+                config(),
+                agent_workspace.path(),
+                landscape.clone(),
+            );
+            let second = tool_with(
+                full_security(security_workspace.path()),
+                config(),
+                agent_workspace.path(),
+                portrait.clone(),
+            );
+            for (tool, paths) in [
+                (&first, &mut landscape_paths),
+                (&second, &mut portrait_paths),
+            ] {
+                let result = tool
+                    .execute(json!({"action": "screenshot"}))
+                    .await
+                    .expect("screenshot runs");
+                assert!(result.success, "screenshot failed: {:?}", result.error);
+                let data = result.output.data().expect("structured output");
+                paths.push(data["path"].as_str().expect("path is a string").to_string());
+            }
+        }
+
+        let mut unique: Vec<&String> = landscape_paths.iter().chain(&portrait_paths).collect();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 8, "every capture has its own path");
+        for path in &landscape_paths {
+            let bytes = std::fs::read(path).expect("landscape capture readable");
+            assert_eq!(png_dimensions(&bytes), (200, 150), "{path} was replaced");
+        }
+        for path in &portrait_paths {
+            let bytes = std::fs::read(path).expect("portrait capture readable");
+            assert_eq!(png_dimensions(&bytes), (150, 200), "{path} was replaced");
+        }
     }
 
     #[tokio::test]
