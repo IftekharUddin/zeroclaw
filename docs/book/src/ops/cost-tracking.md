@@ -202,6 +202,9 @@ cannot ask still stops at an enforced limit, but benefits from a grant made
 elsewhere. Other shared limits and per-agent or per-hop ceilings still apply;
 if both daily and monthly limits are exceeded, each needs its own approval.
 
+The override prompt is not offered while `mode = "warn"`, even with
+`allow_override = true`; no turn pauses to ask in that mode.
+
 Grants exist only in memory and end at the next UTC day or month rollover,
 or when the daemon restarts. The tracker neither reads nor writes
 `state/cost-overrides.json`; files left by earlier builds have no authority.
