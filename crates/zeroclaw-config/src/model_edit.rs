@@ -69,20 +69,18 @@ impl Config {
                 let Some((family, name)) = resolved else {continue};
                 if !visited.insert((family, name.clone())) {continue}
                 let profile = saved.ensure(family, &name).context("missing provider profile")?;
-                for value in profile.api_key.iter_mut().chain(profile.extra_headers.values_mut()) {
-                    decode(value)?;
-                }
                 pending.extend(profile.fallback.iter().map(ToString::to_string));
-                if family == "openrouter"
-                    && let Some(value) = saved.openrouter.get_mut(&name).and_then(|p| p.management_api_key.as_mut())
-                {
-                    decode(value)?;
-                }
+                // A normal load decrypts every `#[secret]` field of the typed
+                // slot. Take the list from the schema, not from a copy here.
                 macro_rules! unchanged {
-                    ($(($field:ident, $kind:literal, $ty:ty)),+ $(,)?) => {
+                    ($(($field:ident, $kind:literal, $ty:ident)),+ $(,)?) => {
                         match family {
-                            $($kind => serde_json::to_value(saved.$field.get(&name))?
-                                == serde_json::to_value(source.providers.models.$field.get(&name))?,)+
+                            $($kind => {
+                                let mut stored = serde_json::to_value(saved.$field.get(&name))?;
+                                let secrets = crate::schema::$ty::secret_field_terminals();
+                                decode_secrets(&mut stored, &secrets, &decode)?;
+                                stored == serde_json::to_value(source.providers.models.$field.get(&name))?
+                            })+
                             _ => false,
                         }
                     };
@@ -93,6 +91,37 @@ impl Config {
             Ok(())
         }).await.context("checking model edit inputs")?
     }
+}
+
+/// Decode each string under the named top-level fields of one saved profile.
+/// A typed slot flattens its base profile, so every `#[secret]` field is a
+/// top-level key. Other fields, such as free-form provider JSON, stay literal.
+fn decode_secrets(
+    profile: &mut serde_json::Value,
+    secrets: &[&str],
+    decode: &dyn Fn(&mut String) -> Result<()>,
+) -> Result<()> {
+    fn strings(
+        value: &mut serde_json::Value,
+        decode: &dyn Fn(&mut String) -> Result<()>,
+    ) -> Result<()> {
+        match value {
+            serde_json::Value::String(text) => decode(text),
+            serde_json::Value::Array(items) => {
+                items.iter_mut().try_for_each(|item| strings(item, decode))
+            }
+            serde_json::Value::Object(entries) => entries
+                .values_mut()
+                .try_for_each(|entry| strings(entry, decode)),
+            _ => Ok(()),
+        }
+    }
+    for (key, value) in profile.as_object_mut().into_iter().flatten() {
+        if secrets.contains(&key.as_str()) {
+            strings(value, decode)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -206,6 +235,75 @@ api_key = "{protected}"
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn guard_compares_encrypted_family_secrets_after_a_normal_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path(), true);
+        let file = |refresh: &str, secret: &str, credit: &str| {
+            let sealed = |text: &str| store.encrypt(text).unwrap();
+            format!(
+                r#"{INPUT}
+[providers.models.qwen.oauth]
+model = "test-model"
+oauth_client_id = "enc:literal-client-id"
+oauth_refresh_token = "{qwen}"
+[providers.models.minimax.oauth]
+model = "test-model"
+oauth_refresh_token = "{minimax}"
+[providers.models.gemini.oauth]
+model = "test-model"
+oauth_client_id = "{id}"
+oauth_client_secret = "{secret}"
+[providers.models.openrouter.credit]
+model = "test-model"
+api_key = "{key}"
+management_api_key = "{credit}"
+"#,
+                qwen = sealed(refresh),
+                minimax = sealed("minimax-refresh"),
+                id = sealed("client-id"),
+                secret = sealed(secret),
+                key = sealed("inference-key"),
+                credit = sealed(credit),
+            )
+        };
+        let mut cfg = committed(&dir, &file("qwen-refresh", "client-secret", "credit-key"));
+        // The daemon load decrypts every `#[secret]` field this way.
+        cfg.decrypt_secrets(&store).unwrap();
+        let targets = [
+            "qwen.oauth",
+            "minimax.oauth",
+            "gemini.oauth",
+            "openrouter.credit",
+        ];
+        for target in targets {
+            cfg.check_model_edit_base("research", target).await.unwrap();
+        }
+        // The same credentials under fresh ciphertext are not drift.
+        let resealed = file("qwen-refresh", "client-secret", "credit-key");
+        std::fs::write(&cfg.config_path, resealed).unwrap();
+        for target in targets {
+            cfg.check_model_edit_base("research", target).await.unwrap();
+        }
+        for (changed, drifted) in [
+            (file("rotated", "client-secret", "credit-key"), "qwen.oauth"),
+            (
+                file("qwen-refresh", "rotated", "credit-key"),
+                "gemini.oauth",
+            ),
+            (
+                file("qwen-refresh", "client-secret", "rotated"),
+                "openrouter.credit",
+            ),
+        ] {
+            std::fs::write(&cfg.config_path, changed).unwrap();
+            for target in targets {
+                let checked = cfg.check_model_edit_base("research", target).await;
+                assert_eq!(checked.is_err(), target == drifted, "{target}");
+            }
+        }
     }
 
     #[tokio::test]
