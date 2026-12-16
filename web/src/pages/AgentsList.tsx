@@ -1,3 +1,4 @@
+import AgentCreation from './AgentCreation';
 import { useEffect, useState, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { Bot, Plus, AlertCircle, MessageSquare, Power } from 'lucide-react';
@@ -167,12 +168,12 @@ function OperatorAgentsList() {
         title={t('nav.agents')}
         description={t('agents_list.description')}
         actions={
-          <Link to="/config/agents">
+          <><AgentCreation onCreated={refresh} /><Link to="/config/agents">
             <Button variant="primary" size="md">
               <Plus className="h-4 w-4" />
               {t('agents_list.new_agent')}
             </Button>
-          </Link>
+          </Link></>
         }
       />
 
