@@ -394,6 +394,17 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    'agentSettings.provider': 'Provider',
+    'agentSettings.runtime': 'Runtime',
+    'agentSettings.unavailable': 'Unavailable',
+    'agentSettings.unset': 'Not configured',
+    'agentSettings.webOnly': 'WebUI only',
+    'agentSettings.confirm': 'This profile may grant more access. I approve the change for this agent.',
+    'agentSettings.memory': 'Read only. The memory backend is fixed at creation.',
+    'agentSettings.channels': 'Read only. Changing a channel requires checking ownership across agents.',
+    'agentSettings.readOnly': 'Read only. No alternative binding is available.',
+    'agentSettings.failed': 'No changes were saved. Refresh and check the current settings.',
+    'agentSettings.saved': 'Saved. Check the reload banner before starting a new conversation.',
     'agentWorkspace.profile': 'Agent profile',
     'agentWorkspace.edit': 'Edit agent',
     'agentWorkspace.identity': 'Name and identity',

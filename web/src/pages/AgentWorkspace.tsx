@@ -7,12 +7,12 @@ import { getToken } from '@/lib/auth';
 import { newSessionId } from '@/lib/chatSessions';
 import { t } from '@/lib/i18n';
 import { AgentChatInner } from './AgentChat';
+import AgentSettings from './AgentSettings';
 import AgentProfile from './AgentProfile';
 import { conversation, visibleRoster, workspaceScope } from './agentWorkspace.logic';
 
 interface Props {
   initialAlias?: string;
-  settings?: (alias: string) => ReactNode;
   creation?: ReactNode;
 }
 
@@ -41,7 +41,7 @@ export default function AgentWorkspace(props: Props) {
   return <Workspace key={identity.scope} {...props} scope={identity.scope} />;
 }
 
-function Workspace({ scope, initialAlias, settings, creation }: Props & { scope: string | null }) {
+function Workspace({ scope, initialAlias, creation }: Props & { scope: string | null }) {
   const { agents, error, retry, loading } = useAvailableAgents(true);
   const { operatorPages } = useNavAccess();
   const aliases = visibleRoster(agents);
@@ -80,7 +80,7 @@ function Workspace({ scope, initialAlias, settings, creation }: Props & { scope:
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
         {error && <div role="alert" className="p-4">{error} <button onClick={retry}>{t('common.retry')}</button></div>}
         {!active && !error && <p className="m-auto p-6">{t(loading ? 'common.loading' : 'agents_list.available_empty')}</p>}
-        {active && settings?.(active)}
+        {active && operatorPages && <AgentSettings key={active} alias={active} />}
         {aliases.filter(alias => active === alias || visited.includes(alias)).map(alias => (
           <div key={alias} hidden={active !== alias} className="min-h-0 flex-1">
             <h2 className="flex h-12 items-center gap-2 border-b border-pc-border px-4 font-semibold">

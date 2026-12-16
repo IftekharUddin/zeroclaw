@@ -155,7 +155,7 @@ function entryValue(entry: { populated?: boolean; value?: unknown }): unknown {
 
 // `listProps` returns array values as a JSON-encoded string (the macro's
 // display_value), not a parsed array. Decode here so callers can `Array.isArray`.
-function entryAsStringArray(entry: { populated?: boolean; value?: unknown } | undefined): string[] {
+export function entryAsStringArray(entry: { populated?: boolean; value?: unknown } | undefined): string[] {
   if (!entry || !entry.populated) return [];
   const raw = entry.value;
   if (Array.isArray(raw)) return raw.map((v) => String(v));
