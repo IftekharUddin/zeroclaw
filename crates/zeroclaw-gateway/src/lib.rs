@@ -1018,6 +1018,7 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
             post(api_quickstart::handle_validate),
         )
         .route("/api/quickstart/apply", post(api_quickstart::handle_apply))
+        .route("/api/quickstart/agents", post(api_config::create_agent::handle))
         .route(
             "/api/quickstart/dismiss",
             post(api_quickstart::handle_dismiss),
