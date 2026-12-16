@@ -139,8 +139,8 @@ export default function Header({ mode, onMenuToggle, onOpenPalette }: HeaderProp
             aria-label={t('nav.cmdk.placeholder')}
           >
             <Search className="h-[20px] w-[20px] shrink-0" />
-          </div>
           </Button>
+          </div>
 
           <Button
             variant="ghost"
