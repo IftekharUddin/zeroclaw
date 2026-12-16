@@ -394,6 +394,13 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    "mode.toggle": "Agent Mode",
+    "mode.guide": "Agent Zero",
+    "mode.guideRole": "Setup assistant",
+    "mode.guideInfo": "Describe an agent, review its profile and approve creation. Setup suggestions cannot use tools.",
+    "mode.static": "Drafts only",
+    "mode.tools": "No tools",
+    "mode.memory": "Session only",
     'agentSettings.provider': 'Provider',
     'agentSettings.runtime': 'Runtime',
     'agentSettings.unavailable': 'Unavailable',

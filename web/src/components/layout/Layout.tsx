@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
-import { Navigate, Outlet, useLocation } from 'react-router-dom';
+import { useAgentMode } from './useAgentMode';
+import AgentWorkspace from '@/pages/AgentWorkspace';
+import { useNavigate, Navigate, Outlet, useLocation } from 'react-router-dom';
 import Sidebar from '@/components/layout/Sidebar';
 import Header from '@/components/layout/Header';
 import ReloadBanner from '@/components/layout/ReloadBanner';
@@ -40,6 +42,10 @@ export default function Layout() {
   // account with neither sees that at `/` too.
   const { session, viaRelay } = useAuth();
   const access = navAccessFor(session);
+  const preference = useAgentMode();
+  const navigate = useNavigate();
+  const mode = access.chat && pathname !== '/agent-workspace' ? preference : null;
+  const alias = /^\/agent\/([^/]+)(?:\/new)?$/.exec(pathname)?.[1];
   const routeAccess = pathAccess(pathname, access);
   const home = homePathFor(access);
 
@@ -67,12 +73,12 @@ export default function Layout() {
   return (
     <div className="min-h-screen bg-pc-base text-pc-text">
       {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
-      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      <div hidden={mode?.enabled}><Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} /></div>
 
       {/* Main area — offset by the fixed 56px rail on desktop, full-width on
           mobile. The rail is always slim, so the offset is constant. */}
-      <MainColumn viaRelay={viaRelay}>
-        <Header
+      <MainColumn expanded={mode?.enabled} viaRelay={viaRelay}>
+        <Header mode={mode}
           onMenuToggle={() => setSidebarOpen((v) => !v)}
           onOpenPalette={openPalette}
         />
@@ -85,7 +91,13 @@ export default function Layout() {
             changes within a page (e.g. /config/providers → /config/browser).
             Keying on the full pathname remounted the entire route tree
             on every section click and reset scroll/state. */}
-        <main className="flex-1 overflow-y-auto min-h-0">
+        {mode?.visited && <main hidden={!mode.enabled} className="min-h-0 flex-1">
+          <ErrorBoundary>
+            <AgentWorkspace initialAlias={alias ? decodeURIComponent(alias) : undefined}
+              enabled={mode.enabled} onSetup={() => { mode.toggle(); if (pathname !== '/quickstart') navigate('/quickstart'); }} />
+          </ErrorBoundary>
+        </main>}
+        <main hidden={mode?.enabled} className="flex-1 overflow-y-auto min-h-0">
           <ErrorBoundary key={pathname.split('/')[1] ?? ''}>
             {pathname === '/' && !access.operatorPages && home ? (
               <Navigate to={home} replace />
