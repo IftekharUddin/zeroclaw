@@ -3,8 +3,11 @@ import { apiFetch, generatePersonalityDraft, getQuickstartState, type Personalit
 import { t } from '@/lib/i18n';
 
 const empty = { name: '', personality: '', instructions: '' };
-export default function AgentCreation({ onCreated, initialRequest = '', label }: {
+export default function AgentCreation({ onCreated, initialRequest = '', label, mode, selectedProvider, onSetup }: {
   onCreated: (alias: string) => void; initialRequest?: string; label?: string;
+  mode?: 'manual' | 'suggest';
+  selectedProvider?: string;
+  onSetup?: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [choices, setChoices] = useState<QuickstartState>();
@@ -23,23 +26,25 @@ export default function AgentCreation({ onCreated, initialRequest = '', label }:
   async function open() {
     const turn = ++epoch.current;
     setBrief(initialRequest);
-    setError(''); setDraft(undefined); setChoices(undefined); setCommitted(false);
+    setError(''); setDraft(mode === 'manual' ? empty : undefined); setChoices(undefined); setCommitted(false);
     setChannel(''); setBusy(false); setProvider(''); setRisk(''); setRuntime('');
     dialog.current?.showModal();
     try {
       const state = await getQuickstartState();
       if (turn !== epoch.current) return;
       setChoices(state);
-      setProvider(state.model_providers[0] ?? '');
+      const chosen = selectedProvider && state.model_providers.includes(selectedProvider)
+        ? selectedProvider : '';
+      setProvider(selectedProvider ? chosen : state.model_providers[0] ?? '');
       setRisk(state.risk_profiles[0] ?? '');
       setRuntime(state.runtime_profiles[0] ?? '');
+      if (mode === 'suggest' && chosen) await suggest(initialRequest, chosen, undefined, turn);
     } catch { if (turn === epoch.current) setError(t('creation.setup')); }
   }
 
-  async function suggest() {
+  async function suggest(brief: string, provider: string, draft: PersonalityDraft | undefined, turn: number) {
     if (!brief.trim() || brief.trim().length < 8) { setError(t('creation.clarify')); return; }
     if (draft && !window.confirm(t('creation.discard'))) return;
-    const turn = epoch.current;
     setBusy(true); setError('');
     try {
       const next = await generatePersonalityDraft(provider, draft?.name ?? '',
@@ -73,7 +78,7 @@ export default function AgentCreation({ onCreated, initialRequest = '', label }:
       </select></label>;
   }
   return <>
-    <button type="button" className="rounded-lg bg-pc-accent px-3 py-2 text-pc-base" onClick={open}>{label ?? t('creation.start')}</button>
+    <button type="button" className="rounded-lg bg-pc-accent px-3 py-2 text-pc-base" disabled={mode === 'suggest' && !initialRequest.trim()} onClick={open}>{label ?? t('creation.start')}</button>
     <dialog ref={dialog} onCancel={e=>{if (busy) e.preventDefault();}} onClose={()=>{epoch.current++;}}
       aria-label={t('creation.start')} className="m-auto max-h-[90dvh] w-[min(94vw,30rem)] overflow-auto rounded-2xl border border-pc-border bg-pc-surface p-5 text-sm text-pc-text backdrop:bg-black/70">
       <h2 className="mb-3 text-lg font-semibold">{t(draft ? 'creation.review':'creation.start')}</h2>
@@ -81,7 +86,7 @@ export default function AgentCreation({ onCreated, initialRequest = '', label }:
         <textarea rows={3} aria-label={t('creation.request')} className="min-w-0 rounded-lg bg-pc-base p-2" value={brief} placeholder={t('creation.request')} onChange={e=>setBrief(e.target.value)} />
         <div className="grid grid-cols-2 items-end gap-3">
           {choices && picker('provider',choices.model_providers,provider,setProvider)}
-          <button type="button" disabled={!provider} className="py-2 text-pc-accent disabled:opacity-50" onClick={suggest}>{t(draft ? 'creation.revise':'creation.suggest')}</button>
+          <button type="button" disabled={!provider} className="py-2 text-pc-accent disabled:opacity-50" onClick={() => void suggest(brief, provider, draft, epoch.current)}>{t(draft ? 'creation.revise':'creation.suggest')}</button>
         </div>
         {choices && (!provider || !risk || !runtime) && <p>{t('creation.setup')}</p>}
         {!draft && <button type="button" className="py-2" onClick={()=>{setError(''); setDraft(empty);}}>{t('creation.manual')}</button>}
@@ -100,6 +105,11 @@ export default function AgentCreation({ onCreated, initialRequest = '', label }:
             onClick={approve}>{t('creation.approve')}</button>
         </>}
       </fieldset>
+      {onSetup && !busy && (!provider || !risk || !runtime) && (
+        <button type="button" className="text-pc-accent" onClick={() => { dialog.current?.close(); onSetup(); }}>
+          {t('zero.setup')}
+        </button>
+      )}
       <p role="status">{busy ? t('common.loading') : error}</p>
       <button type="button" className="mt-3" disabled={busy} onClick={()=>dialog.current?.close()}>{t(committed?'common.close':'common.cancel')}</button>
     </dialog>
