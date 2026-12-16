@@ -67,8 +67,8 @@ export default function AgentCreation({ onCreated, initialRequest = '', label }:
   }
 
   function picker(key:string, options:string[], value:string, change:(s:string)=>void) {
-    return <label className="grid gap-1">{t('creation.'+key)}
-      <select className="rounded-lg bg-pc-base p-2" value={value} onChange={e=>change(e.target.value)}>
+    return <label className="grid min-w-0 gap-1">{t('creation.'+key)}
+      <select className="w-full min-w-0 rounded-lg bg-pc-base p-2" value={value} onChange={e=>change(e.target.value)}>
         {options.map(v=><option key={v} value={v}>{v || t('creation.web')}</option>)}
       </select></label>;
   }
@@ -76,27 +76,27 @@ export default function AgentCreation({ onCreated, initialRequest = '', label }:
     <button type="button" className="rounded-lg bg-pc-accent px-3 py-2 text-pc-base" onClick={open}>{label ?? t('creation.start')}</button>
     <dialog ref={dialog} onCancel={e=>{if (busy) e.preventDefault();}} onClose={()=>{epoch.current++;}}
       aria-label={t('creation.start')} className="m-auto max-h-[90dvh] w-[min(94vw,30rem)] overflow-auto rounded-2xl border border-pc-border bg-pc-surface p-5 text-sm text-pc-text backdrop:bg-black/70">
-      <h2 className="mb-4 text-lg font-semibold">{t(draft ? 'creation.review':'creation.start')}</h2>
-      <fieldset disabled={busy || committed} className="grid gap-3">
-        <textarea aria-label={t('creation.request')} className="rounded-lg bg-pc-base p-3" value={brief} placeholder={t('creation.request')} onChange={e=>setBrief(e.target.value)} />
-        {choices && picker('provider',choices.model_providers,provider,setProvider)}
-        {choices && (!provider || !risk || !runtime) && <p>{t('creation.setup')}</p>}
-        <div className="flex gap-4">
-          <button type="button" disabled={!provider} className="text-pc-accent disabled:opacity-50" onClick={suggest}>{t(draft ? 'creation.revise':'creation.suggest')}</button>
-          {!draft && <button type="button" onClick={()=>setDraft(empty)}>{t('creation.manual')}</button>}
+      <h2 className="mb-3 text-lg font-semibold">{t(draft ? 'creation.review':'creation.start')}</h2>
+      <fieldset disabled={busy || committed} className="grid min-w-0 gap-2">
+        <textarea rows={3} aria-label={t('creation.request')} className="min-w-0 rounded-lg bg-pc-base p-2" value={brief} placeholder={t('creation.request')} onChange={e=>setBrief(e.target.value)} />
+        <div className="grid grid-cols-2 items-end gap-3">
+          {choices && picker('provider',choices.model_providers,provider,setProvider)}
+          <button type="button" disabled={!provider} className="py-2 text-pc-accent disabled:opacity-50" onClick={suggest}>{t(draft ? 'creation.revise':'creation.suggest')}</button>
         </div>
+        {choices && (!provider || !risk || !runtime) && <p>{t('creation.setup')}</p>}
+        {!draft && <button type="button" className="py-2" onClick={()=>{setError(''); setDraft(empty);}}>{t('creation.manual')}</button>}
         {draft && <>
-          {(['name','personality','instructions'] as const).map(key=><label className="grid gap-1" key={key}>{t('creation.'+key)}
-            <textarea rows={key==='name'?1:3} className="rounded-lg bg-pc-base p-2" value={draft[key]} onChange={e=>setDraft({...draft,[key]:e.target.value})}/>
+          {(['name','personality','instructions'] as const).map(key=><label className="grid min-w-0 gap-1" key={key}>{t('creation.'+key)}
+            <textarea rows={key==='name'?1:key==='personality'?2:4} className="min-w-0 rounded-lg bg-pc-base p-2" value={draft[key]} onChange={e=>setDraft({...draft,[key]:e.target.value})}/>
           </label>)}
-          {choices && <>
+          {choices && <div className="grid grid-cols-2 items-center gap-2">
             {picker('permissions',choices.risk_profiles,risk,setRisk)}
             {picker('runtime',choices.runtime_profiles,runtime,setRuntime)}
             <p>{t('creation.memory')}</p>
             {picker('channels',['',...choices.unassigned_channels],channel,setChannel)}
-          </>}
+          </div>}
           <button type="button" className="rounded-lg bg-pc-accent p-2 text-pc-base disabled:opacity-40"
-            disabled={!provider || !risk || !runtime || !draft.personality.trim() || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(draft.name.trim())}
+            disabled={!provider || !risk || !runtime || !draft.personality.trim() || draft.name.trim().toLowerCase() === 'default' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(draft.name.trim())}
             onClick={approve}>{t('creation.approve')}</button>
         </>}
       </fieldset>
