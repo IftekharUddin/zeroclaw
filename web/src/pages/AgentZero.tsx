@@ -9,6 +9,8 @@ interface Props {
   onCreated: (alias: string) => void;
   onSetup: () => void;
   restricted?: boolean;
+  onProvider?: (provider: string) => void;
+  enabled?: boolean;
 }
 
 // A UI guide, never a roster alias or a chat session. Drop local requests
@@ -38,13 +40,15 @@ const examples = [
   ['research', Search],
 ] as const;
 
-function Guide({ onCreated, onSetup }: Props) {
+function Guide({ onCreated, onSetup, onProvider, enabled }: Props) {
   const [request, setRequest] = useState('');
   const [providers, setProviders] = useState<string[]>();
   const [provider, setProvider] = useState('');
+  useEffect(() => { onProvider?.(provider); }, [provider, onProvider]);
   const input = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
+    if (enabled === false) return;
     let active = true;
     const refresh = () => {
       getAgentOptions().then(({ model_providers }) => {
@@ -56,7 +60,7 @@ function Guide({ onCreated, onSetup }: Props) {
     refresh();
     window.addEventListener('focus', refresh);
     return () => { active = false; window.removeEventListener('focus', refresh); };
-  }, []);
+  }, [enabled]);
 
   return <>
     <p className="text-pc-text-secondary">{t('zero.intro')}</p>

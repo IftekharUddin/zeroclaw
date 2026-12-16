@@ -46,11 +46,12 @@ function titleKeyFor(pathname: string): string | undefined {
 }
 
 interface HeaderProps {
+  mode?: { enabled: boolean; toggle: () => void } | null;
   onMenuToggle: () => void;
   onOpenPalette: () => void;
 }
 
-export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
+export default function Header({ mode, onMenuToggle, onOpenPalette }: HeaderProps) {
   const location = useLocation();
   const { logout, session, signOut } = useAuth();
   const { locale, setAppLocale } = useLocaleContext();
@@ -83,29 +84,36 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
 
   return (
     <>
-      <header className="h-14 flex items-center justify-between px-6 border-b animate-fade-in relative" style={{ background: 'var(--pc-bg-surface)', borderColor: 'var(--pc-border)', backdropFilter: 'blur(12px)', zIndex: 100 }}>
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="h-14 flex items-center justify-between px-2 sm:px-6 border-b animate-fade-in relative" style={{ background: 'var(--pc-bg-surface)', borderColor: 'var(--pc-border)', backdropFilter: 'blur(12px)', zIndex: 100 }}>
+        <div className="flex items-center gap-1 sm:gap-3 min-w-9">
           {/* Hamburger — opens the mobile drawer; hidden on desktop where the
               slim rail is always present. */}
-          <Button
+          {!mode?.enabled && <Button
             variant="ghost"
             onClick={onMenuToggle}
             className="md:hidden h-9 w-9 -ml-1.5 border-transparent px-0 shrink-0"
             aria-label={t('header.open_menu')}
           >
             <Menu className="h-5 w-5 shrink-0" />
-          </Button>
+          </Button>}
 
           {/* Page title — the primary on-screen label for the current section
               now that the rail is icon-only. Truncates (rather than pushing the
               action cluster) so the right-side icons never get squeezed. */}
-          <h1 className="h-9 leading-9 text-lg font-semibold tracking-tight truncate min-w-0" style={{ color: 'var(--pc-text-primary)' }}>{pageTitle}</h1>
+          <h1 className="h-9 leading-9 text-lg font-semibold tracking-tight truncate min-w-0" style={{ color: 'var(--pc-text-primary)' }}>{mode?.enabled ? t('nav.agents') : pageTitle}</h1>
         </div>
 
         {/* Right-side controls. shrink-0 so the title yields first and these
             keep their size (icons here are flex items that would otherwise
             collapse in a tight row). */}
-        <div className="flex items-center gap-2 h-9 shrink-0">
+        <div className="flex items-center gap-0 sm:gap-2 h-9 shrink-0">
+          {mode && <button type="button" role="switch" aria-checked={mode.enabled} onClick={mode.toggle}
+            className="inline-flex items-center gap-2 rounded-lg border border-pc-border px-2 py-2 text-xs font-semibold aria-checked:bg-pc-accent/10 aria-checked:text-pc-accent">
+            {t('mode.toggle')}
+            <span aria-hidden className={`flex w-7 rounded-full p-0.5 ${mode.enabled ? 'justify-end bg-pc-accent' : 'bg-pc-text-muted'}`}>
+              <span className="size-3 rounded-full bg-pc-base" />
+            </span>
+          </button>}
           {/* Command-palette trigger — styled like a search field. Opens the
               palette; the same action is bound globally to ⌘K / Ctrl+K, shown
               as a hint chip on the right. */}
@@ -123,13 +131,15 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           </button>
 
           {/* Command-palette trigger — compact icon-only on the smallest screens. */}
+          <div className="hidden min-[400px]:max-sm:block">
           <Button
             variant="ghost"
             onClick={onOpenPalette}
-            className="sm:hidden h-9 w-9 border-transparent px-0"
+            className="h-9 w-9 border-transparent px-0"
             aria-label={t('nav.cmdk.placeholder')}
           >
             <Search className="h-[20px] w-[20px] shrink-0" />
+          </div>
           </Button>
 
           <Button
@@ -147,12 +157,12 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
               onClick={() => setLangOpen(!langOpen)}
               aria-expanded={langOpen}
               aria-label={t('settings.language')}
-              className="h-9 px-3 text-xs font-semibold gap-1.5"
+              className="h-9 px-1 sm:px-3 text-xs font-semibold gap-1.5"
               style={{ background: 'var(--pc-bg-elevated)' }}
             >
               <Globe className="h-[20px] w-[20px] shrink-0" />
-              {locale.toUpperCase()}
-              <ChevronDown className="h-3 w-3 shrink-0" style={{ transform: langOpen ? 'rotate(180deg)' : undefined, transition: 'transform 0.15s' }} />
+              <span className="hidden sm:inline">{locale.toUpperCase()}</span>
+              <ChevronDown className="hidden sm:inline h-3 w-3 shrink-0" style={{ transform: langOpen ? 'rotate(180deg)' : undefined, transition: 'transform 0.15s' }} />
             </Button>
 
             {langOpen && (
