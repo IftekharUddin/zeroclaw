@@ -147,3 +147,56 @@ pub(crate) async fn handle(
             .into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn proposal() -> Proposal {
+        Proposal {
+            name: "reviewer".into(),
+            personality: "Precise".into(),
+            instructions: "Check assumptions".into(),
+            model_provider: "openai.fixture".into(),
+            risk_profile: "safe".into(),
+            runtime_profile: "small".into(),
+            channels: vec![],
+        }
+    }
+    #[test]
+    fn only_new_agent_changes_and_stale_choices_fail() {
+        let mut config = Config::default();
+        for (path, key) in [
+            ("providers.models.openai", "fixture"),
+            ("risk_profiles", "safe"),
+            ("runtime_profiles", "small"),
+        ] {
+            config.create_map_key(path, key).unwrap();
+        }
+        config.dirty_paths.clear();
+        let mut request = proposal();
+        request.channels.push("missing.owner".into());
+        assert!(request.stage(&mut config).is_err());
+        request.channels.clear();
+        request.name = "default".into();
+        assert!(request.stage(&mut config).is_err());
+        assert!(config.dirty_paths.is_empty());
+        proposal().stage(&mut config).unwrap();
+        assert!(
+            config
+                .dirty_paths
+                .iter()
+                .all(|p| p.starts_with("agents.reviewer"))
+        );
+        assert!(proposal().stage(&mut config).is_err());
+    }
+    #[test]
+    fn profile_install_never_replaces_existing_content() {
+        let dir = tempfile::tempdir().unwrap();
+        proposal().install(dir.path()).unwrap();
+        assert!(proposal().install(dir.path()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("SOUL.md")).unwrap(),
+            "Precise"
+        );
+    }
+}
